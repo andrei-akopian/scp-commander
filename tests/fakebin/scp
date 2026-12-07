@@ -1,0 +1,14 @@
+#!/bin/sh
+# Fake scp for tests: strips options and "host:" prefixes, then cp -R.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|-i|-P) shift 2;;
+    --) shift; break;;
+    -*) shift;;
+    *) break;;
+  esac
+done
+src="${1#*:}"; dst="${2#*:}"
+case "$1" in /*) src="$1";; esac
+case "$2" in /*) dst="$2";; esac
+exec cp -Rp "$src" "$dst"

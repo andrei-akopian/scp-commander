@@ -24,3 +24,30 @@ Several keybindings for file transfer:
 after copying file highlight it wherever it is in the other directory / scroll it into view.
 
 Because program is so simple, list all the key bindings on screen.
+
+---
+
+## Usage
+
+```sh
+uv run scp-commander [user@]host[:path] [-l LOCAL_DIR] [-p PORT] [-i IDENTITY_FILE]
+# e.g.
+uv run scp-commander me@example.com:/var/www -l ~/site
+```
+
+Requirements: `ssh` and `scp` on the PATH. Authentication must work non-interactively
+(ssh key / agent, `BatchMode=yes` is used because the TUI cannot answer password prompts).
+One ssh connection is shared (ControlMaster) for listing, deleting and copying.
+
+Notes:
+- Shift+arrow / Shift+A / Shift+D copies from the active panel to the other one
+  (Shift+→ from the left panel, Shift+← from the right panel). Directories are copied recursively.
+- If the target already exists on the other side, you are asked before it is overwritten.
+- Delete requires pressing `Y` (Enter does not confirm a delete).
+- Some terminals do not report Shift+arrow; use Shift+A / Shift+D instead.
+
+## Development
+
+```sh
+uv run pytest   # uses fake ssh/scp scripts in tests/fakebin, no network needed
+```
