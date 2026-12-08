@@ -46,17 +46,30 @@ def human_size(n: int) -> str:
     return f"{n}B"  # pragma: no cover
 
 
-def format_row(entry: Entry, width: int) -> Text:
-    """Render one list row, showing size/date only as far as `width` allows."""
+HINT_STYLE = "dim italic"
+
+
+def format_row(entry: Entry, width: int, hint: str | None = None) -> Text:
+    """Render one list row, showing size/date only as far as `width` allows.
+
+    `hint` is a key hint (e.g. "↑/W") drawn faintly at the right end of the name
+    column, dropped if the panel is too narrow to keep a readable name.
+    """
     show_date = width >= 44
     show_size = width >= 28
     extra = (SIZE_W + 1 if show_size else 0) + (DATE_W + 1 if show_date else 0)
     name_w = max(width - extra, 1)
 
     label = entry.name + ("/" if entry.is_dir and entry.name != ".." else "")
-    if len(label) > name_w:
-        label = label[: max(name_w - 1, 0)] + "…" if name_w > 1 else label[:name_w]
-    text = Text(label.ljust(name_w), style="bold cyan" if entry.is_dir else "")
+    hint_w = 0
+    if hint and name_w >= len(hint) + 7:
+        hint_w = len(hint) + 1  # one blank cell between name and hint
+    avail = name_w - hint_w
+    if len(label) > avail:
+        label = label[: max(avail - 1, 0)] + "…" if avail > 1 else label[:avail]
+    text = Text(label.ljust(avail), style="bold cyan" if entry.is_dir else "")
+    if hint_w:
+        text.append(" " + hint, style=HINT_STYLE)
     if entry.name == "..":
         return text
     if show_size:
@@ -74,6 +87,14 @@ def format_row(entry: Entry, width: int) -> Text:
 class FileList(OptionList):
     can_focus = False  # keys are handled by the App so both panels behave alike
 
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        self.app.call_later(self.app.update_ghost)
+
+
+class Ghost(Static):
+    """Faint overlay row in the *other* panel, level with the focused entry."""
+
 
 class Panel(Vertical):
     def __init__(self, side: str, backend: Backend, **kw) -> None:
@@ -82,10 +103,13 @@ class Panel(Vertical):
         self.backend = backend
         self.path = ""
         self.entries: list[Entry] = []  # real entries only (no "..")
+        self.hints: dict[int, str] = {}  # row index -> key hint text
+        self.row_width = 1
         self.show_parent = False
 
     def compose(self) -> ComposeResult:
         yield FileList()
+        yield Ghost("", classes="ghost")
 
     @property
     def olist(self) -> FileList:
@@ -106,6 +130,7 @@ class Panel(Vertical):
 
     def show(self, path: str, entries: list[Entry], select: str | None = None) -> None:
         keep = self.olist.highlighted
+        self.hints = {}
         self.path = path
         self.entries = entries
         self.show_parent = path != self.backend.sep_path.dirname(path)
@@ -121,10 +146,12 @@ class Panel(Vertical):
 
     def render_rows(self) -> None:
         ol = self.olist
-        width = max(ol.scrollable_content_region.width, 1)
+        width = self.row_width = max(ol.scrollable_content_region.width, 1)
         keep = ol.highlighted
         ol.clear_options()
-        ol.add_options([Option(format_row(e, width)) for e in self.rows])
+        ol.add_options(
+            [Option(format_row(e, width, self.hints.get(i))) for i, e in enumerate(self.rows)]
+        )
         if keep is not None:
             self.set_cursor(keep)
 
@@ -136,6 +163,16 @@ class Panel(Vertical):
         self.olist.highlighted = max(0, min(idx, len(rows) - 1))
         self.olist.scroll_to_highlight()
 
+    def set_hints(self, hints: dict[int, str]) -> None:
+        """Update key hints, redrawing only the rows whose hint changed."""
+        old, self.hints = self.hints, hints
+        rows = self.rows
+        for i in set(old) | set(hints):
+            if i < len(rows) and old.get(i) != hints.get(i):
+                self.olist.replace_option_prompt_at_index(
+                    i, format_row(rows[i], self.row_width, hints.get(i))
+                )
+
     def move(self, delta: int) -> None:
         cur = self.olist.highlighted or 0
         self.set_cursor(cur + delta)
@@ -143,6 +180,7 @@ class Panel(Vertical):
     def on_resize(self, event: events.Resize) -> None:
         if self.rows:
             self.render_rows()
+        self.app.call_after_refresh(self.app.update_ghost)
 
 
 class ConfirmScreen(ModalScreen[bool]):
@@ -189,7 +227,9 @@ class SCPCommander(App):
     TITLE = "SCP Commander"
     CSS = """
     #panels { height: 1fr; }
-    Panel { width: 1fr; height: 100%; border: round $primary-darken-2; }
+    Panel { width: 1fr; height: 100%; border: round $primary-darken-2; layers: base ghost; }
+    Panel > FileList { layer: base; }
+    Panel > .ghost { layer: ghost; display: none; height: 1; width: 100%; background: #0c0c0c; color: #7a7a7a; }
     Panel.active { border: round $accent; }
     Panel.active > FileList > .option-list--option-highlighted { background: $accent; color: $text; text-style: bold; }
     Panel > FileList { scrollbar-gutter: stable; border: none; padding: 0; background: transparent; height: 1fr; }
@@ -266,6 +306,56 @@ class SCPCommander(App):
         bar.update(Text(msg))
         bar.set_class(error, "error")
 
+    # -- key hints on the entries --------------------------------------------
+    def refresh_hints(self) -> None:
+        """Label the entries each key would lead to, and place the copy ghost row."""
+        for side in (LEFT, RIGHT):
+            p = self.panel(side)
+            hints: dict[int, list[str]] = {}
+            idx = p.olist.highlighted
+            if idx is not None and idx < len(p.rows):
+                if side != self.active:
+                    hints.setdefault(idx, []).append("→/D" if side == RIGHT else "←/A")
+                else:
+                    hints.setdefault(idx - 1, []).append("↑/W")
+                    hints.setdefault(idx + 1, []).append("↓/S")
+                    row = p.rows[idx]
+                    if row is PARENT:
+                        hints.setdefault(idx, []).append("Enter/Esc up")
+                    else:
+                        hints.setdefault(idx, []).append("Enter open" if row.is_dir else "Enter copy…")
+                        if p.show_parent:
+                            hints.setdefault(0, []).append("Esc up")
+            n = len(p.rows)
+            p.set_hints({i: " · ".join(h) for i, h in hints.items() if 0 <= i < n})
+        self.update_ghost()
+        self.call_after_refresh(self.update_ghost)
+
+    def update_ghost(self) -> None:
+        """Faint row in the other panel, level with the focused entry, naming the
+        key that copies it over."""
+        for p in (self.panel(LEFT), self.panel(RIGHT)):
+            p.query_one(Ghost).display = False
+        src, dst = self.cur, self.other
+        entry = src.current
+        if entry is None or src.olist.highlighted is None:
+            return
+        y = src.olist.highlighted - int(src.olist.scroll_offset.y)
+        if not 0 <= y < dst.olist.size.height:
+            return
+        key = "Shift+→ / D" if src.side == LEFT else "Shift+← / A"
+        name = entry.name + ("/" if entry.is_dir else "")
+        text = Text(f" {key}  copy ‘{name}’ here")
+        if any(e.name == entry.name for e in dst.entries):
+            text.append("  (overwrites)", style="#b58900")
+        dh = dst.olist.highlighted
+        if dh is not None and dh - int(dst.olist.scroll_offset.y) == y:
+            text.append("   ·   " + ("→/D" if dst.side == RIGHT else "←/A") + " go here")
+        ghost = dst.query_one(Ghost)
+        ghost.styles.offset = (0, y)
+        ghost.update(text)
+        ghost.display = True
+
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         return not isinstance(self.screen, ModalScreen)
 
@@ -282,14 +372,17 @@ class SCPCommander(App):
             self.status(str(exc), error=True)
             return
         panel.show(resolved, entries, select)
+        self.refresh_hints()
         self.status("")
 
     # -- navigation actions -------------------------------------------------
     def action_move(self, delta: int) -> None:
         self.cur.move(delta)
+        self.refresh_hints()
 
     def action_switch(self, side: str) -> None:
         self.set_active(side)
+        self.refresh_hints()
 
     def action_parent(self) -> None:
         now = time.monotonic()
@@ -378,6 +471,7 @@ class SCPCommander(App):
         finally:
             self.busy = False
         dst.show(resolved, entries, select=entry.name)
+        self.refresh_hints()
         self.status(f"Copied {entry.name} → {dst.backend.label}:{dst_dir}")
 
     # -- delete -------------------------------------------------------------
@@ -408,4 +502,5 @@ class SCPCommander(App):
             self.status(f"Delete failed: {exc}", error=True)
             return
         panel.show(resolved, entries, select=neighbour)
+        self.refresh_hints()
         self.status(f"Deleted {entry.name}")

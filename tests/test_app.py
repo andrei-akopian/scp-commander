@@ -252,3 +252,39 @@ async def test_ui_quit_key(tmp_path, remote):
         await settle(pilot)
         await pilot.press("q")
     assert app.return_code in (0, None)
+
+
+def test_format_row_hint():
+    e = Entry("hello.txt", False, 1)
+    row = format_row(e, 50, "↑/W").plain
+    assert "hello.txt" in row and "↑/W" in row and len(row) == 50
+    # too narrow to keep a readable name: hint is dropped
+    assert "↑/W" not in format_row(e, 9, "↑/W").plain
+    # long name is truncated to make room for the hint
+    long = format_row(Entry("x" * 60, False), 30, "Enter open").plain
+    assert "… Enter open" in long and len(long) == 30
+
+
+async def test_ui_key_hints_and_ghost_row(tmp_path, remote):
+    from scp_commander.app import Ghost
+
+    app, ldir, rdir = await make_app(tmp_path, remote)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        left, right = app.panel(LEFT), app.panel(RIGHT)
+        # rows: 0 '..', 1 adir (cursor), 2 a.txt, 3 b.txt
+        assert left.hints == {0: "↑/W · Esc up", 1: "Enter open", 2: "↓/S"}
+        assert right.hints == {1: "→/D"}
+        await pilot.press("down")  # a.txt
+        assert left.hints == {0: "Esc up", 1: "↑/W", 2: "Enter copy…", 3: "↓/S"}
+        ghost = right.query_one(Ghost)
+        await pilot.pause()
+        assert ghost.display and ghost.styles.offset.y.value == 2
+        assert not left.query_one(Ghost).display
+        assert "Shift+→ / D" in str(ghost.render()) and "a.txt" in str(ghost.render())
+        await pilot.press("d")  # right is active now; ghost moves to the left panel
+        await pilot.pause()
+        assert left.hints == {2: "←/A"} and not ghost.display
+        lg = left.query_one(Ghost)
+        assert lg.display and lg.styles.offset.y.value == 1  # level with 'sub/'
+        assert "Shift+← / A" in str(lg.render()) and "sub/" in str(lg.render())
