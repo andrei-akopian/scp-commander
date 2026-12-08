@@ -2,7 +2,7 @@
 
 [(this) Github Repo](https://github.com/andrei-akopian/scp-commander) | [MIT License](LICENSE.md)
 
-A two panel terminal file manager for transfering files over ssh/scp. Author uses MacOS and Debian Linux, expect little maintainance outside of that.
+A two panel terminal file manager for transfering files over ssh/scp. Author uses MacOS and Debian Linux, expect little maintainance outside of that. Project was implemented by Claude Sonnet 5.5
 
 Made with Python and [Textual](https://textual.textualize.io/)
 
