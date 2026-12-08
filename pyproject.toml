@@ -1,7 +1,8 @@
 [project]
 name = "scp-commander"
 version = "0.1.0"
-description = "Add your description here"
+description = "Two-panel TUI file manager over scp: local on the left, remote on the right"
+readme = "README.md"
 authors = [
     { name = "andrei-akopian", email = "andrei.a.akopian@gmail.com" }
 ]

@@ -52,6 +52,8 @@ HELP_TEXT = """\
   Shift+→ / D / L   copy focused entry from the left panel to the right
   Shift+← / A / H   copy focused entry from the right panel to the left
   Ctrl+X            cancel a running transfer
+  (Shift+arrows need terminal support, e.g. not macOS Terminal.app by default;
+   Shift+D/L and Shift+A/H always work. See README.)
   The copied entry is highlighted in the other panel afterwards.
 
 [b]Delete[/b]
