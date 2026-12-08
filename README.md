@@ -2,7 +2,7 @@
 
 [(this) Github Repo](https://github.com/andrei-akopian/scp-commander) | [MIT License](LICENSE.md)
 
-A two panel terminal file manager for transfering files over ssh/scp. Author uses MacOS and Debian Linux, expect little maintainance outside of that. Project was implemented by Claude Sonnet 5.5
+A two panel TUI file manager for transfering files over ssh/scp. Author uses MacOS and Debian Linux, expect little maintainance outside of that. Project was implemented by Claude Sonnet 5.5
 
 Made with Python and [Textual](https://textual.textualize.io/)
 
@@ -12,6 +12,8 @@ Similar projects include:
 - [termscp](https://github.com/veeso/termscp)
 
 The primary advantage of this project is simplicity of UI, though it is less feature rich.
+
+![Screenshot of TUI app in use](images/screenshot.png)
 
 ## Usage
 
