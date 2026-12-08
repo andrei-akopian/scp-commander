@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -9,7 +11,10 @@ from scp_commander.formatting import format_row, human_size
 from scp_commander.screens import ConfirmScreen
 from scp_commander.widgets import LEFT, RIGHT
 from scp_commander.backends import (
+    BackendError,
+    Cancelled,
     Entry,
+    Job,
     LocalBackend,
     RemoteBackend,
     parse_ls_line,
@@ -80,6 +85,31 @@ def test_local_listdir_and_delete(tmp_path):
     assert b.listdir(path)[1] == []
 
 
+def test_local_paths_are_protected_through_symlink_alias(tmp_path):
+    from scp_commander.backends import is_protected_path
+
+    alias = tmp_path / "root-alias"
+    alias.symlink_to("/", target_is_directory=True)
+    assert is_protected_path(LocalBackend(), str(alias / "etc"))
+    with pytest.raises(BackendError, match="protected"):
+        LocalBackend().delete(str(alias / "etc"), True)
+
+
+def test_local_tree_size_counts_symlink_targets_and_bounds_cycles(tmp_path):
+    source = tmp_path / "source"
+    external = tmp_path / "external"
+    source.mkdir()
+    external.mkdir()
+    (external / "payload").write_bytes(b"x" * 8192)
+    (source / "external").symlink_to(external, target_is_directory=True)
+
+    backend = LocalBackend()
+    assert backend.tree_size(str(source)) == 8192
+
+    (source / "cycle").symlink_to(source, target_is_directory=True)
+    assert backend.tree_size(str(source)) is None
+
+
 def test_remote_listdir_delete_transfer(remote, tmp_path):
     rdir = tmp_path / "remote dir"
     rdir.mkdir()
@@ -102,6 +132,71 @@ def test_remote_listdir_delete_transfer(remote, tmp_path):
     remote.delete(str(rdir / "sub"), True)
     remote.delete(str(rdir / "l.txt"), False)
     assert [e.name for e in remote.listdir(str(rdir))[1]] == ["r.txt"]
+
+
+def test_remote_home_and_tilde_paths_are_resolved_for_explicit_start(
+    remote, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    target = tmp_path / "remote dir"
+    target.mkdir()
+
+    resolved, _ = remote.listdir("~/remote dir")
+
+    assert resolved == os.path.realpath(target)
+    assert remote.home_dir == os.path.realpath(tmp_path)
+    with pytest.raises(BackendError, match="protected"):
+        remote.delete(str(tmp_path), True)
+
+
+def test_remote_directory_size_uses_apparent_bytes(remote, tmp_path):
+    sparse = tmp_path / "sparse"
+    sparse.mkdir()
+    with (sparse / "large.bin").open("wb") as stream:
+        stream.truncate(8 * 1024 * 1024)
+
+    assert remote.tree_size(str(sparse)) >= 8 * 1024 * 1024
+
+
+def test_remote_delete_rechecks_protected_path_after_symlink_resolution(remote, tmp_path):
+    alias = tmp_path / "root-alias"
+    alias.symlink_to("/", target_is_directory=True)
+
+    with pytest.raises(BackendError, match="protected"):
+        remote.delete(str(alias / "etc"), True)
+
+
+def test_remote_close_uses_configured_port(monkeypatch):
+    from scp_commander import backends
+
+    remote = RemoteBackend("fakehost", port=2222, ssh_cmd=f"{FAKEBIN}/ssh")
+    calls = []
+    monkeypatch.setattr(backends.subprocess, "run", lambda argv, **kw: calls.append(argv))
+
+    remote.close()
+
+    assert calls and calls[0][calls[0].index("-p") : calls[0].index("-p") + 2] == [
+        "-p",
+        "2222",
+    ]
+
+
+def test_listing_limits_are_reported(tmp_path, remote, monkeypatch):
+    from scp_commander import backends
+
+    (tmp_path / "a").write_text("a")
+    (tmp_path / "b").write_text("b")
+    monkeypatch.setattr(backends, "MAX_LISTING_ENTRIES", 1)
+
+    with pytest.raises(BackendError, match="more than 1 entries"):
+        LocalBackend().listdir(str(tmp_path))
+
+    with pytest.raises(BackendError, match="more than 1 entries"):
+        remote.listdir(str(tmp_path))
+
+    monkeypatch.setattr(backends, "MAX_LISTING_BYTES", 32)
+    with pytest.raises(BackendError, match="safety limit"):
+        remote.listdir(str(tmp_path))
 
 
 def test_remote_bad_dir(remote, tmp_path):
@@ -263,6 +358,14 @@ async def test_ui_quit_key(tmp_path, remote):
     assert app.return_code in (0, None)
 
 
+async def test_ui_ctrl_c_quits(tmp_path, remote):
+    app, *_ = await make_app(tmp_path, remote)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("ctrl+c")
+    assert app.return_code in (0, None)
+
+
 def test_format_row_hint():
     e = Entry("hello.txt", False, 1)
     row = format_row(e, 50, "↑/W/K").plain
@@ -361,7 +464,7 @@ async def test_ui_directory_size_is_measured(tmp_path, remote):
 async def test_ui_refuses_when_no_space(tmp_path, remote):
     app, ldir, rdir = await make_app(tmp_path, remote)
     (ldir / "c.txt").write_bytes(b"xx")
-    remote.free_space = lambda path: 1  # one byte free on the "remote"
+    remote.free_space = lambda path, job=None: 1  # one byte free on the "remote"
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(pilot)
         names = [e.name for e in app.panel(LEFT).entries]
@@ -369,6 +472,40 @@ async def test_ui_refuses_when_no_space(tmp_path, remote):
         await settle(pilot)
         assert not (rdir / "c.txt").exists()
         assert "Not enough space" in status_text(app)
+
+
+async def test_ui_confirms_when_free_space_is_unknown(tmp_path, remote):
+    app, ldir, _ = await make_app(tmp_path, remote)
+    (ldir / "c.txt").write_bytes(b"x")
+    remote.free_space = lambda path, job=None: None
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        names = [e.name for e in app.panel(LEFT).entries]
+        await pilot.press(*(["down"] * names.index("c.txt")), "shift+right")
+        await settle(pilot)
+        assert isinstance(app.screen, ConfirmScreen)
+        assert "free space could not be determined" in str(
+            app.screen.query_one("#dialog-detail").render()
+        ).lower()
+        await pilot.press("n")
+
+
+async def test_ui_refuses_same_file_through_path_alias(tmp_path):
+    from scp_commander.backends import RemoteBackend
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "same.txt").write_text("data")
+    alias = tmp_path / "alias"
+    alias.symlink_to(shared, target_is_directory=True)
+    remote = RemoteBackend("localhost", ssh_cmd=f"{FAKEBIN}/ssh", scp_cmd=f"{FAKEBIN}/scp")
+    app = SCPCommander(LocalBackend(), remote, local_path=str(alias), remote_path=str(shared))
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        left, right = app.panel(LEFT), app.panel(RIGHT)
+        entry = next(e for e in left.entries if e.name == "same.txt")
+        assert "same file" in app.check_transfer(left, right, entry).lower()
 
 
 async def test_ui_refuses_file_dir_mismatch(tmp_path, remote):
@@ -410,7 +547,7 @@ async def test_ui_delete_on_parent_row_explains(tmp_path, remote):
 
 async def test_ui_cancel_running_transfer(tmp_path):
     slow = tmp_path / "slowscp"
-    slow.write_text("#!/bin/sh\nexec sleep 30\n")
+    slow.write_text("#!/bin/sh\nsleep 30 &\nwait\n")
     slow.chmod(0o755)
     remote = RemoteBackend("h", ssh_cmd=f"{FAKEBIN}/ssh", scp_cmd=str(slow))
     app, ldir, rdir = await make_app(tmp_path, remote)
@@ -422,7 +559,7 @@ async def test_ui_cancel_running_transfer(tmp_path):
             if app.busy and "Copying" in status_text(app):
                 break
         assert app.busy
-        await pilot.press("q")  # quitting while busy asks first
+        await pilot.press("ctrl+c")  # quitting while busy asks first
         await settle(pilot)
         assert isinstance(app.screen, ConfirmScreen)
         await pilot.press("n")
@@ -432,6 +569,36 @@ async def test_ui_cancel_running_transfer(tmp_path):
         assert not app.busy
         assert "Cancelled" in status_text(app)
     remote.close()
+
+
+async def test_quitting_during_delete_cancels_the_operation(tmp_path, remote):
+    app, ldir, _ = await make_app(tmp_path, remote)
+    local = app.backends[LEFT]
+    target = ldir / "a.txt"
+    started = threading.Event()
+
+    def wait_for_cancel(path, is_dir, job=None):
+        started.set()
+        while job and not job.cancelled:
+            time.sleep(0.01)
+        raise Cancelled("delete cancelled")
+
+    local.delete = wait_for_cancel
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("down", "ctrl+d")
+        await settle(pilot)
+        assert isinstance(app.screen, ConfirmScreen)
+        await pilot.press("y")
+        for _ in range(50):
+            await pilot.pause(0.02)
+            if started.is_set():
+                break
+        assert started.is_set()
+        await pilot.press("q", "y")
+        await settle(pilot)
+
+    assert target.exists()
 
 
 async def test_ui_empty_dir_and_connection_error_notice(tmp_path, remote):
@@ -501,3 +668,16 @@ def test_tree_size_and_free_space(remote, tmp_path):
     assert remote.tree_size(str(tmp_path / "d")) >= 1000  # du counts blocks
     assert remote.free_space(str(tmp_path)) > 0
     assert remote.tree_size(str(tmp_path / "missing")) is None
+
+
+def test_local_delete_honors_cancelled_job(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "keep").write_text("data")
+    job = Job()
+    job.cancel()
+
+    with pytest.raises(Cancelled):
+        LocalBackend().delete(str(target), True, job)
+
+    assert (target / "keep").read_text() == "data"

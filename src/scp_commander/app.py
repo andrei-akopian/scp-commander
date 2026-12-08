@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections import deque
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -37,9 +40,10 @@ KEYS_TEXT = (
     "[b]↑↓/WS/KJ[/b] move  [b]←→/AD/HL[/b] switch panel  [b]Enter[/b] open dir / copy file  "
     "[b]Esc[/b] parent dir  [b]R[/b] reload\n"
     "[b]Shift+→/D/L[/b] copy to right  [b]Shift+←/A/H[/b] copy to left  [b]Ctrl+D[/b] delete  "
-    "[b]Ctrl+X[/b] cancel copy  [b]?[/b] help  [b]{q}[/b] quit"
+    "[b]Ctrl+X[/b] cancel operation  [b]?[/b] help  [b]Ctrl+C / {q}[/b] quit"
 )
 IDLE_STATUS = "Press ? for help"
+_T = TypeVar("_T")
 
 
 class SCPCommander(App):
@@ -78,6 +82,7 @@ class SCPCommander(App):
         Binding("shift+left,A,shift+a,H,shift+h", "copy('left')", "Copy left", show=False),
         Binding("ctrl+d", "delete", "Delete", show=False),
         Binding("ctrl+x", "cancel", "Cancel", show=False),
+        Binding("ctrl+c", "quit", "Quit", show=False),
         Binding("r,R,f5", "reload", "Reload", show=False),
         Binding("question_mark,f1", "help", "Help", show=False),
         Binding("q,Q,shift+q,ctrl+q", "quit", "Quit", show=False),
@@ -116,6 +121,8 @@ class SCPCommander(App):
             self.load(side, self.start_paths[side])
 
     def on_unmount(self) -> None:
+        if self.job:
+            self.job.cancel()
         for b in self.backends.values():
             b.close()
 
@@ -150,7 +157,12 @@ class SCPCommander(App):
     async def _confirm(self, screen: ConfirmScreen) -> bool:
         """Show a dialog from a worker and wait for the answer."""
         fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-        self.push_screen(screen, lambda ok: fut.set_result(bool(ok)))
+
+        def finish(ok: bool | None) -> None:
+            if not fut.done():
+                fut.set_result(bool(ok))
+
+        self.push_screen(screen, finish)
         return await fut
 
     # -- key hints on the entries ------------------------------------------
@@ -207,13 +219,37 @@ class SCPCommander(App):
 
     # -- loading -----------------------------------------------------------
     def load(self, side: str, path: str, select: str | None = None) -> None:
-        self.run_worker(self._load(side, path, select), group=f"load-{side}", exclusive=True)
+        job = Job()
+        self.run_worker(self._load(side, path, select, job), group=f"load-{side}", exclusive=True)
 
-    async def _load(self, side: str, path: str, select: str | None) -> None:
+    async def _blocking(
+        self,
+        func: Callable[..., _T],
+        *args: Any,
+        cancel_job: Job,
+        **kwargs: Any,
+    ) -> _T:
+        """Run blocking backend work without abandoning its thread on worker cancellation."""
+        task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancel_job.cancel()
+            try:
+                await asyncio.shield(task)
+            except BaseException:
+                pass
+            raise
+
+    async def _load(self, side: str, path: str, select: str | None, job: Job) -> None:
         panel = self.panel(side)
         self.status(f"Loading {panel.backend.label}:{path or '~'} …")
         try:
-            resolved, entries = await asyncio.to_thread(panel.backend.listdir, path)
+            resolved, entries = await self._blocking(
+                panel.backend.listdir, path, job=job, cancel_job=job
+            )
+        except Cancelled:
+            return
         except BackendError as exc:
             self.status(str(exc), error=True)
             if not panel.loaded:  # nothing to show yet: say why inside the panel
@@ -302,7 +338,7 @@ class SCPCommander(App):
         ok = await self._confirm(
             ConfirmScreen(
                 "Quit?",
-                "An operation is still running.\nQuitting cancels it; a partial copy may remain.",
+                "An operation is still running.\nQuitting cancels it; partial changes may remain.",
                 enter_confirms=False,
                 danger=True,
             )
@@ -331,7 +367,7 @@ class SCPCommander(App):
         if error:
             self.status(error, error=True)
         elif self.busy:
-            self.status("Another operation is still running (Ctrl+X cancels a copy).", error=True)
+            self.status("Another operation is still running (Ctrl+X cancels it).", error=True)
         else:
             self.busy = True
             self.job = Job()
@@ -347,10 +383,16 @@ class SCPCommander(App):
             kind = lambda e: "a directory" if e.is_dir else "a file"  # noqa: E731
             return f"'{entry.name}' is {kind(entry)} here but {kind(existing)} there — refusing."
         remote = self.backends[RIGHT]
-        if remote.is_localhost() and src.backend.join(src.path, entry.name) == dst.backend.join(
-            dst.path, entry.name
-        ):
-            return "Source and destination are the same file (remote is localhost)."
+        if remote.is_localhost():
+            src_path = src.backend.join(src.path, entry.name)
+            dst_path = dst.backend.join(dst.path, entry.name)
+            if src.backend.canonical_path(src_path) == dst.backend.canonical_path(dst_path):
+                return "Source and destination are the same file (remote is localhost)."
+            try:
+                if os.path.samefile(src_path, dst_path):
+                    return "Source and destination are the same file (remote is localhost)."
+            except OSError:
+                pass
         return None
 
     async def _transfer_flow(
@@ -364,8 +406,10 @@ class SCPCommander(App):
             self.status(f"Checking {shown} …")
             size = entry.size
             if entry.is_dir:
-                size = await asyncio.to_thread(src.backend.tree_size, src_path)
-            free = await asyncio.to_thread(dst.backend.free_space, dst_dir)
+                size = await self._blocking(src.backend.tree_size, src_path, job=job, cancel_job=job)
+            if job.cancelled:
+                raise Cancelled()
+            free = await self._blocking(dst.backend.free_space, dst_dir, job=job, cancel_job=job)
             if job.cancelled:
                 raise Cancelled()
             if size is not None and free is not None and size > free:
@@ -397,6 +441,11 @@ class SCPCommander(App):
                 danger = True
                 title = "Large transfer?"
                 notes.append(f"Large transfer (limit {human_size(self.large_bytes)}).")
+            if free is None:
+                danger = True
+                if not notes:
+                    title = "Destination space unknown?"
+                notes.append("Destination free space could not be determined.")
             if ask or notes:
                 detail = f"{shown}\n→ {dst.backend.label}:{dst_dir}"
                 if size is not None:
@@ -420,7 +469,15 @@ class SCPCommander(App):
             timer = self.set_interval(1.0, tick)
             result: BackendError | None = None
             try:
-                await asyncio.to_thread(transfer, src.backend, src_path, dst.backend, dst_dir, job)
+                await self._blocking(
+                    transfer,
+                    src.backend,
+                    src_path,
+                    dst.backend,
+                    dst_dir,
+                    job,
+                    cancel_job=job,
+                )
             except BackendError as exc:
                 result = exc
             finally:
@@ -430,7 +487,13 @@ class SCPCommander(App):
             select = entry.name if not result else (dst.current.name if dst.current else None)
             if dst.path == dst_dir:
                 try:
-                    resolved, entries = await asyncio.to_thread(dst.backend.listdir, dst_dir)
+                    refresh_job = Job()
+                    resolved, entries = await self._blocking(
+                        dst.backend.listdir,
+                        dst_dir,
+                        job=refresh_job,
+                        cancel_job=refresh_job,
+                    )
                     dst.show(resolved, entries, select=select)
                     self.refresh_hints()
                 except BackendError:
@@ -468,19 +531,23 @@ class SCPCommander(App):
                 error=True,
             )
         elif self.busy:
-            self.status("Another operation is still running (Ctrl+X cancels a copy).", error=True)
+            self.status("Another operation is still running (Ctrl+X cancels it).", error=True)
         else:
             self.busy = True
-            self.job = None
-            self.run_worker(self._delete_flow(panel, entry, path), group="op")
+            self.job = Job()
+            self.run_worker(self._delete_flow(panel, entry, path, self.job), group="op")
 
-    async def _delete_flow(self, panel: Panel, entry: Entry, path: str) -> None:
+    async def _delete_flow(self, panel: Panel, entry: Entry, path: str, job: Job) -> None:
         shown = entry.name + ("/" if entry.is_dir else "")
         try:
             size: int | None = entry.size
             if entry.is_dir:
                 self.status(f"Measuring {shown} …")
-                size = await asyncio.to_thread(panel.backend.tree_size, path)
+                size = await self._blocking(
+                    panel.backend.tree_size, path, job=job, cancel_job=job
+                )
+            if job.cancelled:
+                raise Cancelled()
             lines = [shown, f"on {panel.backend.label}:{panel.path}"]
             if entry.is_dir:
                 lines.append(
@@ -494,17 +561,29 @@ class SCPCommander(App):
             if not await self._confirm(screen):
                 self.status("Delete cancelled.")
                 return
+            if job.cancelled:
+                raise Cancelled()
 
             names = [e.name for e in panel.entries]
             i = names.index(entry.name) if entry.name in names else 0
             neighbour = names[i + 1] if i + 1 < len(names) else (names[i - 1] if i > 0 else None)
             self.status(f"Deleting {shown} …")
-            await asyncio.to_thread(panel.backend.delete, path, entry.is_dir)
-            resolved, entries = await asyncio.to_thread(panel.backend.listdir, panel.path)
+            await self._blocking(
+                panel.backend.delete, path, entry.is_dir, job, cancel_job=job
+            )
+            resolved, entries = await self._blocking(
+                panel.backend.listdir, panel.path, job=job, cancel_job=job
+            )
             panel.show(resolved, entries, select=neighbour)
             self.refresh_hints()
             self.status(f"Deleted {shown}")
+        except Cancelled:
+            self.status(
+                f"Delete cancelled — some contents of {shown} may already be removed.", error=True
+            )
         except BackendError as exc:
             self.status(f"Delete failed: {exc}", error=True)
         finally:
             self.busy = False
+            if self.job is job:
+                self.job = None

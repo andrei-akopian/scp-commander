@@ -15,6 +15,7 @@ class ConfirmScreen(ModalScreen[bool]):
     BINDINGS = [
         Binding("y", "answer(True)", "Yes"),
         Binding("n,escape", "answer(False)", "No"),
+        Binding("ctrl+c", "answer(False)", "Cancel"),
         Binding("enter", "enter", "Confirm", show=False),
     ]
 
@@ -31,7 +32,7 @@ class ConfirmScreen(ModalScreen[bool]):
             yield Static(self._title, id="dialog-title")
             yield Static(self._detail, id="dialog-detail")
             yes = "[b]Y[/b]es / [b]Enter[/b]" if self._enter_confirms else "[b]Y[/b]es"
-            yield Static(f"{yes}  ·  [b]N[/b]o / [b]Esc[/b]", id="dialog-keys")
+            yield Static(f"{yes}  ·  [b]N[/b]o / [b]Esc[/b] / [b]Ctrl+C[/b]", id="dialog-keys")
 
     def action_answer(self, value: bool) -> None:
         self.dismiss(value)
@@ -45,13 +46,13 @@ HELP_TEXT = """\
 [b]Navigate[/b]
   ↑ ↓ / W S / K J   move cursor          Enter   open directory
   ← → / A D / H L   switch panel         Esc     go up one directory
-  R / F5            reload both panels   Q       quit
+  R / F5            reload both panels   Q / Ctrl+C   quit
 
 [b]Copy[/b]  (left = local, right = remote; scp, directories are recursive)
   Enter on a file   ask, then copy to the other panel
   Shift+→ / D / L   copy focused entry from the left panel to the right
   Shift+← / A / H   copy focused entry from the right panel to the left
-  Ctrl+X            cancel a running transfer
+  Ctrl+X            cancel a running operation
   (Shift+arrows need terminal support, e.g. not macOS Terminal.app by default;
    Shift+D/L and Shift+A/H always work. See README.)
   The copied entry is highlighted in the other panel afterwards.
@@ -62,16 +63,20 @@ HELP_TEXT = """\
 [b]Safety[/b]
   • Transfers above the size limit (default 100 MB; --large-mb) ask first,
     even Shift copies. Directory sizes are measured before asking.
-  • Copies that would not fit in the free space are refused.
+  • Copies that would not fit in known free space are refused; unknown free space asks first.
   • Overwriting / merging into an existing entry asks first.
   • Root, top-level directories and your home directory cannot be deleted.
-  • Quitting during a transfer asks first.
+  • Quitting during an operation asks first; cancellation may leave partial changes.
+  • Listings above 20,000 entries or the remote output safety limit are refused.
   • Passwords can't be typed here: use an ssh key or ssh-agent.
 """
 
 
 class HelpScreen(ModalScreen[None]):
-    BINDINGS = [Binding("escape,enter,q,question_mark,f1", "close", "Close")]
+    BINDINGS = [
+        Binding("escape,enter,q,question_mark,f1", "close", "Close"),
+        Binding("ctrl+c", "quit", "Quit"),
+    ]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="help"):
@@ -81,3 +86,6 @@ class HelpScreen(ModalScreen[None]):
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+    def action_quit(self) -> None:
+        self.app.action_quit()

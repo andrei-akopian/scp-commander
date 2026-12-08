@@ -9,7 +9,9 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import selectors
 import shlex
+import signal
 import shutil
 import stat
 import subprocess
@@ -20,6 +22,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 LOCALHOST_NAMES = {"localhost", "127.0.0.1", "::1"}
+MAX_LISTING_ENTRIES = 20_000
+MAX_LISTING_BYTES = 8 * 1024 * 1024
+MAX_STDERR_BYTES = 64 * 1024
 
 
 class BackendError(Exception):
@@ -27,7 +32,7 @@ class BackendError(Exception):
 
 
 class Cancelled(BackendError):
-    """The user cancelled a running transfer."""
+    """The user cancelled a running backend operation."""
 
 
 @dataclass(frozen=True)
@@ -64,21 +69,25 @@ class Backend:
     path_mod = os.path  # os.path or posixpath, used for joining/splitting paths
     home_dir: str | None = None
 
-    def listdir(self, path: str) -> tuple[str, list[Entry]]:
+    def listdir(self, path: str, job: Job | None = None) -> tuple[str, list[Entry]]:
         """Return (resolved absolute path, sorted entries without '..')."""
         raise NotImplementedError
 
     def join(self, path: str, name: str) -> str:
         return self.path_mod.join(path, name)
 
-    def delete(self, path: str, is_dir: bool) -> None:
+    def canonical_path(self, path: str) -> str:
+        """Return the backend's physical path when already known, otherwise normalized."""
+        return self.path_mod.normpath(path)
+
+    def delete(self, path: str, is_dir: bool, job: Job | None = None) -> None:
         raise NotImplementedError
 
-    def tree_size(self, path: str) -> int | None:
+    def tree_size(self, path: str, job: Job | None = None) -> int | None:
         """Total bytes below `path`, or None when it could not be determined in time."""
         raise NotImplementedError
 
-    def free_space(self, path: str) -> int | None:
+    def free_space(self, path: str, job: Job | None = None) -> int | None:
         """Free bytes on the file system holding `path`, or None if unknown."""
         raise NotImplementedError
 
@@ -90,14 +99,30 @@ class LocalBackend(Backend):
     label = "local"
 
     def __init__(self) -> None:
-        self.home_dir = os.path.expanduser("~")
+        self.home_dir = os.path.realpath(os.path.expanduser("~"))
 
-    def listdir(self, path: str) -> tuple[str, list[Entry]]:
+    def canonical_path(self, path: str) -> str:
         path = os.path.abspath(os.path.expanduser(path))
+        if path == os.path.sep:
+            return path
+        parent, name = os.path.split(path)
+        return os.path.join(os.path.realpath(parent or os.path.sep), name)
+
+    def listdir(self, path: str, job: Job | None = None) -> tuple[str, list[Entry]]:
+        path = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
         entries: list[Entry] = []
         try:
             with os.scandir(path) as it:
+                scanned = 0
                 for de in it:
+                    if job and job.cancelled:
+                        raise Cancelled("listing cancelled")
+                    scanned += 1
+                    if scanned > MAX_LISTING_ENTRIES:
+                        raise BackendError(
+                            f"{path}: more than {MAX_LISTING_ENTRIES:,} entries; "
+                            "refusing to load an unbounded listing."
+                        )
                     try:
                         st = de.stat()  # follow symlinks
                     except OSError:
@@ -112,37 +137,94 @@ class LocalBackend(Backend):
             raise BackendError(f"{path}: {exc.strerror or exc}") from exc
         return path, sort_entries(entries)
 
-    def delete(self, path: str, is_dir: bool) -> None:
+    def delete(self, path: str, is_dir: bool, job: Job | None = None) -> None:
+        path = self.canonical_path(path)
+        if is_protected_path(self, path):
+            raise BackendError(f"refusing to delete protected path: {path}")
         try:
+            if job and job.cancelled:
+                raise Cancelled("delete cancelled")
             if is_dir and not os.path.islink(path):
-                shutil.rmtree(path)
+                self._delete_tree(path, job)
             else:
                 os.remove(path)
+        except Cancelled:
+            raise
         except OSError as exc:
             raise BackendError(f"delete failed: {exc.strerror or exc}") from exc
 
-    def tree_size(self, path: str, budget: float = 5.0) -> int | None:
+    def _delete_tree(self, path: str, job: Job | None) -> None:
+        """Delete bottom-up, checking cancellation between entries and never following links."""
+        stack: list[tuple[str, os.ScandirIterator]] = [(path, os.scandir(path))]
+        try:
+            while stack:
+                if job and job.cancelled:
+                    raise Cancelled("delete cancelled; some contents may already be removed")
+                current, entries = stack[-1]
+                try:
+                    entry = next(entries)
+                except StopIteration:
+                    entries.close()
+                    stack.pop()
+                    os.rmdir(current)
+                    continue
+                child = entry.path
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((child, os.scandir(child)))
+                    else:
+                        os.remove(child)
+                except OSError as exc:
+                    raise BackendError(f"delete failed: {exc.strerror or exc}") from exc
+        finally:
+            for _, entries in stack:
+                entries.close()
+
+    def tree_size(
+        self, path: str, job: Job | None = None, budget: float = 5.0
+    ) -> int | None:
         deadline = time.monotonic() + budget
         total = 0
-        stack = [path]
+        stack: list[tuple[str, bool, tuple[int, int] | None]] = [(path, False, None)]
+        active: set[tuple[int, int]] = set()
         while stack:
+            if job and job.cancelled:
+                raise Cancelled("size check cancelled")
             if time.monotonic() > deadline:
                 return None
-            try:
-                with os.scandir(stack.pop()) as it:
-                    for de in it:
-                        try:
-                            if de.is_dir(follow_symlinks=False):
-                                stack.append(de.path)
-                            else:
-                                total += de.stat(follow_symlinks=False).st_size
-                        except OSError:
-                            continue
-            except OSError:
+            current, exiting, identity = stack.pop()
+            if exiting:
+                if identity is not None:
+                    active.discard(identity)
                 continue
+            try:
+                st = os.stat(current, follow_symlinks=True)
+                if stat.S_ISDIR(st.st_mode):
+                    identity = (st.st_dev, st.st_ino)
+                    if identity in active:
+                        return None  # symlink cycle; report unknown rather than undercount
+                    active.add(identity)
+                    stack.append((current, True, identity))
+                    with os.scandir(current) as it:
+                        for de in it:
+                            if job and job.cancelled:
+                                raise Cancelled("size check cancelled")
+                            if time.monotonic() > deadline:
+                                return None
+                            child_stat = de.stat(follow_symlinks=True)
+                            if stat.S_ISDIR(child_stat.st_mode):
+                                stack.append((de.path, False, None))
+                            else:
+                                total += child_stat.st_size
+                else:
+                    total += st.st_size
+            except OSError:
+                return None
         return total
 
-    def free_space(self, path: str) -> int | None:
+    def free_space(self, path: str, job: Job | None = None) -> int | None:
+        if job and job.cancelled:
+            raise Cancelled("operation cancelled")
         try:
             return shutil.disk_usage(path).free
         except OSError:
@@ -183,6 +265,110 @@ def parse_ls_line(line: str, now: datetime | None = None) -> Entry | None:
     return Entry(name, m["perm"][0] == "d", int(m["size"]), mtime)
 
 
+def _signal_process_group(proc: subprocess.Popen, sig: int) -> None:
+    """Signal a process launched in its own session, falling back to its direct PID."""
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        if proc.poll() is None:
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                pass
+
+
+def _terminate_process_tree(proc: subprocess.Popen, grace: float = 1.0) -> None:
+    """Stop the subprocess group, escalating so pipe readers cannot be stranded."""
+    _signal_process_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        _signal_process_group(proc, signal.SIGKILL)
+        proc.wait()
+        return
+    try:
+        os.killpg(proc.pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return
+    _signal_process_group(proc, signal.SIGKILL)
+
+
+def _run_process(
+    argv: list[str],
+    *,
+    timeout: float | None = None,
+    job: Job | None = None,
+    max_stdout_bytes: int | None = None,
+) -> tuple[str, str, int]:
+    """Run a command with bounded pipe capture, cancellation, timeout, and child cleanup."""
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    if job:
+        job.attach(proc)
+
+    stdout = bytearray()
+    stderr = bytearray()
+    exceeded_output_limit = False
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    selector = selectors.DefaultSelector()
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        while selector.get_map() or proc.poll() is None:
+            if job and job.cancelled:
+                _terminate_process_tree(proc)
+                raise Cancelled("operation cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                _terminate_process_tree(proc)
+                raise subprocess.TimeoutExpired(argv, timeout)
+
+            for key, _ in selector.select(0.1):
+                try:
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                if key.data == "stdout":
+                    if max_stdout_bytes is None:
+                        stdout.extend(chunk)
+                    else:
+                        room = max_stdout_bytes - len(stdout)
+                        if room > 0:
+                            stdout.extend(chunk[:room])
+                        if len(chunk) > room and not exceeded_output_limit:
+                            exceeded_output_limit = True
+                            _terminate_process_tree(proc)
+                elif len(stderr) < MAX_STDERR_BYTES:
+                    stderr.extend(chunk[: MAX_STDERR_BYTES - len(stderr)])
+
+        if job and job.cancelled:
+            raise Cancelled("operation cancelled")
+        if exceeded_output_limit:
+            raise BackendError("command output exceeded the configured safety limit")
+        return (
+            stdout.decode(errors="replace"),
+            stderr.decode(errors="replace"),
+            proc.wait(),
+        )
+    finally:
+        selector.close()
+        if proc.poll() is None:
+            _terminate_process_tree(proc)
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+        if job:
+            job.detach(proc)
+
+
 class RemoteBackend(Backend):
     path_mod = posixpath
 
@@ -200,6 +386,7 @@ class RemoteBackend(Backend):
         self.identity = identity
         self.ssh_cmd = ssh_cmd
         self.scp_cmd = scp_cmd
+        self._remote_os: str | None = None
         # Short path: unix socket paths are length limited.
         self._ctl_dir = tempfile.mkdtemp(prefix="scpc", dir="/tmp")
         self._common = [
@@ -222,24 +409,43 @@ class RemoteBackend(Backend):
         return self.hostname in LOCALHOST_NAMES
 
     # -- helpers -----------------------------------------------------------
-    def _ssh(self, remote_cmd: str, timeout: float = 60) -> str:
+    def _ssh(
+        self,
+        remote_cmd: str,
+        timeout: float | None = 60,
+        job: Job | None = None,
+        max_stdout_bytes: int | None = None,
+    ) -> str:
         argv = [self.ssh_cmd, *self._common]
         if self.port:
             argv += ["-p", str(self.port)]
         argv += [self.host, remote_cmd]
         try:
-            res = subprocess.run(
-                argv, capture_output=True, text=True, errors="replace", timeout=timeout
+            stdout, stderr, returncode = _run_process(
+                argv,
+                timeout=timeout,
+                job=job,
+                max_stdout_bytes=max_stdout_bytes,
             )
         except subprocess.TimeoutExpired as exc:
-            raise BackendError(f"{self.host}: no answer within {timeout:.0f}s") from exc
+            limit = f"{timeout:.0f}s" if timeout is not None else "the timeout"
+            raise BackendError(f"{self.host}: no answer within {limit}") from exc
+        except Cancelled:
+            raise
+        except BackendError as exc:
+            if max_stdout_bytes and "output exceeded" in str(exc):
+                raise BackendError(
+                    f"{self.host}: command output exceeded the "
+                    f"{max_stdout_bytes // (1024 * 1024)} MiB safety limit."
+                ) from exc
+            raise
         except OSError as exc:
             raise BackendError(f"cannot run {self.ssh_cmd}: {exc}") from exc
-        if res.returncode != 0:
+        if returncode != 0:
             raise BackendError(
-                explain_ssh_error(res.stderr, self.host) or f"ssh exited with {res.returncode}"
+                explain_ssh_error(stderr, self.host) or f"ssh exited with {returncode}"
             )
-        return res.stdout
+        return stdout
 
     def scp_argv(self, src: str, dst: str) -> list[str]:
         argv = [self.scp_cmd, *self._common, "-r", "-p"]
@@ -251,40 +457,97 @@ class RemoteBackend(Backend):
         return f"{self.host}:{path}"
 
     # -- interface ---------------------------------------------------------
-    def listdir(self, path: str) -> tuple[str, list[Entry]]:
-        cd = f"cd -- {shlex.quote(path)}" if path else "cd"
-        out = self._ssh(f"{cd} || exit 3; pwd; LC_ALL=C ls -lAL 2>/dev/null; true")
+    def listdir(self, path: str, job: Job | None = None) -> tuple[str, list[Entry]]:
+        if not path or path == "~":
+            cd = 'cd -P -- "$HOME"'
+        elif path.startswith("~/"):
+            cd = f'cd -P -- "$HOME"/{shlex.quote(path[2:])}'
+        else:
+            cd = f"cd -P -- {shlex.quote(path)}"
+        marker = "__SCP_COMMANDER_HOME__"
+        command = (
+            'home=$(cd -P -- "$HOME" 2>/dev/null && pwd -P) || home=""; '
+            f"{cd} || exit 3; "
+            f'printf "%s\\n%s\\n%s\\n" "{marker}" "$home" "$(pwd -P)"; '
+            "LC_ALL=C ls -lAL"
+        )
+        out = self._ssh(command, job=job, max_stdout_bytes=MAX_LISTING_BYTES)
         lines = out.splitlines()
-        if not lines:
-            raise BackendError(f"{path or '~'}: cannot read directory")
-        resolved = lines[0]
-        if not path:
-            self.home_dir = resolved
-        entries = [e for e in (parse_ls_line(l) for l in lines[1:]) if e]
+        try:
+            marker_idx = lines.index(marker)
+            home = lines[marker_idx + 1]
+            resolved = lines[marker_idx + 2]
+        except (ValueError, IndexError) as exc:
+            raise BackendError(f"{path or '~'}: cannot read directory") from exc
+        self.home_dir = posixpath.normpath(home) if home else None
+        entries = [e for e in (parse_ls_line(l) for l in lines[marker_idx + 3 :]) if e]
+        if len(entries) > MAX_LISTING_ENTRIES:
+            raise BackendError(
+                f"{resolved}: more than {MAX_LISTING_ENTRIES:,} entries; "
+                "refusing to load an unbounded listing."
+            )
         return resolved, sort_entries(entries)
 
-    def delete(self, path: str, is_dir: bool) -> None:
+    def delete(self, path: str, is_dir: bool, job: Job | None = None) -> None:
         flag = "-rf" if is_dir else "-f"
-        self._ssh(f"rm {flag} -- {shlex.quote(path)}")
+        path = posixpath.normpath(path)
+        command = (
+            f"p={shlex.quote(path)}; "
+            'if [ -d "$p" ] && [ ! -L "$p" ]; then '
+            'target=$(cd -P -- "$p" && pwd -P) || exit 4; '
+            'else case "$p" in */*) parent=${p%/*}; base=${p##*/};; '
+            '*) parent=.; base=$p;; esac; '
+            '[ -n "$parent" ] || parent=/; '
+            'resolved_parent=$(cd -P -- "$parent" && pwd -P) || exit 4; '
+            'target=$resolved_parent/$base; fi; '
+            'home=$(cd -P -- "$HOME" && pwd -P) || exit 4; '
+            'parent=${target%/*}; base=${target##*/}; [ -n "$parent" ] || parent=/; '
+            'if [ "$target" = / ] || [ "$parent" = / ] || [ "$target" = "$home" ]; then '
+            'echo "refusing to delete protected path: $target" >&2; exit 5; fi; '
+            'for root_entry in /*; do '
+            'if [ -d "$root_entry" ]; then '
+            'root_real=$(cd -P -- "$root_entry" && pwd -P) || continue; '
+            'if [ "$root_real" = "$target" ]; then '
+            'echo "refusing to delete protected path: $target" >&2; exit 5; fi; '
+            'fi; done; '
+            'cd -P -- "$parent" || exit 4; '
+            f"rm {flag} -- \"$base\""
+        )
+        self._ssh(command, timeout=None, job=job)
 
-    def tree_size(self, path: str) -> int | None:
+    def tree_size(self, path: str, job: Job | None = None) -> int | None:
         try:
-            out = self._ssh(f"du -sk -- {shlex.quote(path)} 2>/dev/null | tail -1", timeout=20)
+            if self._remote_os is None:
+                self._remote_os = self._ssh("uname -s", timeout=10, job=job).strip()
+            quoted_path = shlex.quote(path)
+            if self._remote_os in {"Darwin", "FreeBSD", "OpenBSD", "NetBSD"}:
+                command = f"du -L -A -s -k -- {quoted_path}"
+            else:
+                command = f"du -L --apparent-size -s -k -- {quoted_path}"
+            out = self._ssh(command, timeout=20, job=job)
             return int(out.split()[0]) * 1024
+        except Cancelled:
+            raise
         except (BackendError, ValueError, IndexError):
             return None
 
-    def free_space(self, path: str) -> int | None:
+    def free_space(self, path: str, job: Job | None = None) -> int | None:
         try:
-            out = self._ssh(f"df -Pk -- {shlex.quote(path)} | tail -1", timeout=15)
-            return int(out.split()[3]) * 1024
+            out = self._ssh(f"df -Pk -- {shlex.quote(path)}", timeout=15, job=job)
+            return int(out.splitlines()[-1].split()[3]) * 1024
+        except Cancelled:
+            raise
         except (BackendError, ValueError, IndexError):
             return None
 
     def close(self) -> None:
+        argv = [self.ssh_cmd, *self._common]
+        if self.port:
+            argv += ["-p", str(self.port)]
+        argv += ["-O", "exit", self.host]
         try:
             subprocess.run(
-                [self.ssh_cmd, *self._common, "-O", "exit", self.host],
+                argv,
                 capture_output=True,
                 timeout=5,
             )
@@ -294,24 +557,33 @@ class RemoteBackend(Backend):
 
 
 class Job:
-    """Handle that lets another thread cancel a running transfer."""
+    """Cancellation handle shared by a UI worker and its blocking backend thread."""
 
     def __init__(self) -> None:
-        self.cancelled = False
+        self._cancelled = threading.Event()
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
 
     def attach(self, proc: subprocess.Popen) -> None:
         with self._lock:
             self._proc = proc
             if self.cancelled:
-                proc.terminate()
+                _signal_process_group(proc, signal.SIGTERM)
+
+    def detach(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
 
     def cancel(self) -> None:
+        self._cancelled.set()
         with self._lock:
-            self.cancelled = True
-            if self._proc and self._proc.poll() is None:
-                self._proc.terminate()
+            if self._proc:
+                _signal_process_group(self._proc, signal.SIGTERM)
 
 
 def transfer(
@@ -327,24 +599,48 @@ def transfer(
     else:
         raise BackendError("transfer needs one local and one remote side")
     try:
-        proc = subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace"
+        _, err, returncode = _run_process(
+            argv, job=job, max_stdout_bytes=MAX_STDERR_BYTES
         )
+    except Cancelled:
+        raise
     except OSError as exc:
         raise BackendError(f"cannot run scp: {exc}") from exc
-    if job:
-        job.attach(proc)
-    _, err = proc.communicate()
-    if job and job.cancelled:
-        raise Cancelled("transfer cancelled")
-    if proc.returncode != 0:
-        raise BackendError(explain_ssh_error(err, host) or f"scp exited with {proc.returncode}")
+    if returncode != 0:
+        raise BackendError(explain_ssh_error(err, host) or f"scp exited with {returncode}")
 
 
 def is_protected_path(backend: Backend, path: str) -> bool:
-    """Paths that must never be deleted from the UI: root, top-level dirs, and $HOME."""
+    """Check root, top-level, and home protection against physical path aliases."""
     mod = backend.path_mod
-    path = mod.normpath(path)
+    path = backend.canonical_path(path)
     if path == mod.sep or mod.dirname(path) == mod.sep:
         return True
-    return backend.home_dir is not None and path == mod.normpath(backend.home_dir)
+    if backend.home_dir is not None and path == backend.canonical_path(backend.home_dir):
+        return True
+    if isinstance(backend, LocalBackend):
+        try:
+            candidate = os.stat(path)
+        except OSError:
+            return False
+        try:
+            protected = [os.stat(os.path.sep)]
+            with os.scandir(os.path.sep) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=True):
+                            protected.append(entry.stat(follow_symlinks=True))
+                    except OSError:
+                        continue
+        except OSError:
+            return True
+        if backend.home_dir:
+            try:
+                protected.append(os.stat(backend.home_dir))
+            except OSError:
+                return True
+        return any(
+            candidate.st_dev == item.st_dev and candidate.st_ino == item.st_ino
+            for item in protected
+        )
+    return False
