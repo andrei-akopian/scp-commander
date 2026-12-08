@@ -1,225 +1,45 @@
-"""Textual UI for SCP Commander: two panels, local on the left, remote on the right."""
+"""SCP Commander application: two panels, local on the left, remote on the right."""
 
 from __future__ import annotations
 
 import asyncio
 import time
 from collections import deque
-from datetime import datetime
 
 from rich.text import Text
-from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal
 from textual.screen import ModalScreen
-from textual.widgets import OptionList, Static
-from textual.widgets.option_list import Option
+from textual.widgets import Static
 
 from .backends import (
-    Backend,
     BackendError,
+    Cancelled,
     Entry,
+    Job,
     LocalBackend,
     RemoteBackend,
+    is_protected_path,
     transfer,
 )
+from .formatting import PARENT, human_size
+from .screens import ConfirmScreen, HelpScreen
+from .widgets import LEFT, RIGHT, Ghost, Panel
 
-SIZE_W = 6
-DATE_W = 16
-PARENT = Entry("..", True)
+MB = 1024 * 1024
+DEFAULT_LARGE_BYTES = 100 * MB
 
-LEFT, RIGHT = "left", "right"
+UP_KEYS, DOWN_KEYS = "↑/W/K", "↓/S/J"
+TO_LEFT_KEYS, TO_RIGHT_KEYS = "←/A/H", "→/D/L"
 
-
-# --------------------------------------------------------------------------
-# formatting helpers (pure, unit tested)
-# --------------------------------------------------------------------------
-def human_size(n: int) -> str:
-    if n < 1024:
-        return f"{n}B"
-    value = float(n)
-    for unit in "KMGTP":
-        value /= 1024
-        if value < 1024 or unit == "P":
-            return f"{value:.1f}{unit}" if value < 10 else f"{value:.0f}{unit}"
-    return f"{n}B"  # pragma: no cover
-
-
-HINT_STYLE = "dim italic"
-
-
-def format_row(entry: Entry, width: int, hint: str | None = None) -> Text:
-    """Render one list row, showing size/date only as far as `width` allows.
-
-    `hint` is a key hint (e.g. "↑/W") drawn faintly at the right end of the name
-    column, dropped if the panel is too narrow to keep a readable name.
-    """
-    show_date = width >= 44
-    show_size = width >= 28
-    extra = (SIZE_W + 1 if show_size else 0) + (DATE_W + 1 if show_date else 0)
-    name_w = max(width - extra, 1)
-
-    label = entry.name + ("/" if entry.is_dir and entry.name != ".." else "")
-    hint_w = 0
-    if hint and name_w >= len(hint) + 7:
-        hint_w = len(hint) + 1  # one blank cell between name and hint
-    avail = name_w - hint_w
-    if len(label) > avail:
-        label = label[: max(avail - 1, 0)] + "…" if avail > 1 else label[:avail]
-    text = Text(label.ljust(avail), style="bold cyan" if entry.is_dir else "")
-    if hint_w:
-        text.append(" " + hint, style=HINT_STYLE)
-    if entry.name == "..":
-        return text
-    if show_size:
-        size = "<DIR>" if entry.is_dir else human_size(entry.size)
-        text.append(" " + size.rjust(SIZE_W), style="dim")
-    if show_date:
-        when = datetime.fromtimestamp(entry.mtime).strftime("%Y-%m-%d %H:%M") if entry.mtime else ""
-        text.append(" " + when.ljust(DATE_W), style="dim")
-    return text
-
-
-# --------------------------------------------------------------------------
-# widgets
-# --------------------------------------------------------------------------
-class FileList(OptionList):
-    can_focus = False  # keys are handled by the App so both panels behave alike
-
-    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
-        super().watch_scroll_y(old_value, new_value)
-        self.app.call_later(self.app.update_ghost)
-
-
-class Ghost(Static):
-    """Faint overlay row in the *other* panel, level with the focused entry."""
-
-
-class Panel(Vertical):
-    def __init__(self, side: str, backend: Backend, **kw) -> None:
-        super().__init__(id=f"panel-{side}", **kw)
-        self.side = side
-        self.backend = backend
-        self.path = ""
-        self.entries: list[Entry] = []  # real entries only (no "..")
-        self.hints: dict[int, str] = {}  # row index -> key hint text
-        self.row_width = 1
-        self.show_parent = False
-
-    def compose(self) -> ComposeResult:
-        yield FileList()
-        yield Ghost("", classes="ghost")
-
-    @property
-    def olist(self) -> FileList:
-        return self.query_one(FileList)
-
-    @property
-    def rows(self) -> list[Entry]:
-        return ([PARENT] if self.show_parent else []) + self.entries
-
-    @property
-    def current(self) -> Entry | None:
-        """Entry under the cursor, None if on '..' or empty."""
-        idx = self.olist.highlighted
-        rows = self.rows
-        if idx is None or idx >= len(rows) or rows[idx] is PARENT:
-            return None
-        return rows[idx]
-
-    def show(self, path: str, entries: list[Entry], select: str | None = None) -> None:
-        keep = self.olist.highlighted
-        self.hints = {}
-        self.path = path
-        self.entries = entries
-        self.show_parent = path != self.backend.sep_path.dirname(path)
-        self.border_title = f"{self.backend.label}:{path}"
-        self.render_rows()
-        rows = self.rows
-        target = None
-        if select is not None:
-            target = next((i for i, e in enumerate(rows) if e.name == select), None)
-        if target is None:
-            target = 1 if len(rows) > 1 and keep is None else 0
-        self.set_cursor(target)
-
-    def render_rows(self) -> None:
-        ol = self.olist
-        width = self.row_width = max(ol.scrollable_content_region.width, 1)
-        keep = ol.highlighted
-        ol.clear_options()
-        ol.add_options(
-            [Option(format_row(e, width, self.hints.get(i))) for i, e in enumerate(self.rows)]
-        )
-        if keep is not None:
-            self.set_cursor(keep)
-
-    def set_cursor(self, idx: int) -> None:
-        rows = self.rows
-        if not rows:
-            self.olist.highlighted = None
-            return
-        self.olist.highlighted = max(0, min(idx, len(rows) - 1))
-        self.olist.scroll_to_highlight()
-
-    def set_hints(self, hints: dict[int, str]) -> None:
-        """Update key hints, redrawing only the rows whose hint changed."""
-        old, self.hints = self.hints, hints
-        rows = self.rows
-        for i in set(old) | set(hints):
-            if i < len(rows) and old.get(i) != hints.get(i):
-                self.olist.replace_option_prompt_at_index(
-                    i, format_row(rows[i], self.row_width, hints.get(i))
-                )
-
-    def move(self, delta: int) -> None:
-        cur = self.olist.highlighted or 0
-        self.set_cursor(cur + delta)
-
-    def on_resize(self, event: events.Resize) -> None:
-        if self.rows:
-            self.render_rows()
-        self.app.call_after_refresh(self.app.update_ghost)
-
-
-class ConfirmScreen(ModalScreen[bool]):
-    BINDINGS = [
-        Binding("y", "answer(True)", "Yes"),
-        Binding("n,escape", "answer(False)", "No"),
-        Binding("enter", "enter", "Confirm", show=False),
-    ]
-
-    def __init__(self, title: str, detail: str, enter_confirms: bool = True, danger: bool = False):
-        super().__init__()
-        self._title, self._detail = title, detail
-        self._enter_confirms = enter_confirms
-        self._danger = danger
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="dialog", classes="danger" if self._danger else ""):
-            yield Static(self._title, id="dialog-title")
-            yield Static(self._detail, id="dialog-detail")
-            keys = "[b]Y[/b]es / [b]Enter[/b]  ·  [b]N[/b]o / [b]Esc[/b]" if self._enter_confirms else "[b]Y[/b]es  ·  [b]N[/b]o / [b]Esc[/b]"
-            yield Static(keys, id="dialog-keys")
-
-    def action_answer(self, value: bool) -> None:
-        self.dismiss(value)
-
-    def action_enter(self) -> None:
-        if self._enter_confirms:
-            self.dismiss(True)
-
-
-# --------------------------------------------------------------------------
-# app
-# --------------------------------------------------------------------------
 KEYS_TEXT = (
-    "[b]↑/W[/b] up  [b]↓/S[/b] down  [b]←/→[/b] [b]A/D[/b] switch panel  "
-    "[b]Enter[/b] open dir / transfer file  [b]Esc[/b] parent dir\n"
-    "[b]Shift+→/D[/b] copy to right  [b]Shift+←/A[/b] copy to left  "
-    "[b]Ctrl+D[/b] delete  [b]{q}[/b] quit"
+    "[b]↑↓/WS/KJ[/b] move  [b]←→/AD/HL[/b] switch panel  [b]Enter[/b] open dir / copy file  "
+    "[b]Esc[/b] parent dir  [b]R[/b] reload\n"
+    "[b]Shift+→/D/L[/b] copy to right  [b]Shift+←/A/H[/b] copy to left  [b]Ctrl+D[/b] delete  "
+    "[b]Ctrl+X[/b] cancel copy  [b]?[/b] help  [b]{q}[/b] quit"
 )
+IDLE_STATUS = "Press ? for help"
 
 
 class SCPCommander(App):
@@ -228,42 +48,56 @@ class SCPCommander(App):
     CSS = """
     #panels { height: 1fr; }
     Panel { width: 1fr; height: 100%; border: round $primary-darken-2; layers: base ghost; }
-    Panel > FileList { layer: base; }
-    Panel > .ghost { layer: ghost; display: none; height: 1; width: 100%; background: #0c0c0c; color: #7a7a7a; }
     Panel.active { border: round $accent; }
-    Panel.active > FileList > .option-list--option-highlighted { background: $accent; color: $text; text-style: bold; }
-    Panel > FileList { scrollbar-gutter: stable; border: none; padding: 0; background: transparent; height: 1fr; }
+    Panel > FileList { layer: base; scrollbar-gutter: stable; border: none; padding: 0; background: transparent; height: 1fr; }
     Panel > FileList > .option-list--option-highlighted { background: $primary-darken-3; }
-    #status { height: 1; padding: 0 1; background: $surface; }
+    Panel.active > FileList > .option-list--option-highlighted { background: $accent; color: $text; text-style: bold; }
+    Panel > .ghost { layer: ghost; display: none; height: 1; width: 100%; background: #0c0c0c; color: #7a7a7a; }
+    Panel > .notice { layer: ghost; display: none; height: auto; width: 100%; margin-top: 3; padding: 0 2; text-align: center; color: $text-muted; }
+    Panel > .notice.error { color: $error; }
+    #status { height: 1; padding: 0 1; background: $surface; color: $text-muted; }
     #status.error { color: $error; }
     #keys { height: auto; padding: 0 1; background: $panel; color: $text-muted; }
     #keys.hint { background: $warning; color: $text; }
-    ConfirmScreen { align: center middle; }
+    ConfirmScreen, HelpScreen { align: center middle; }
     #dialog { width: 64; max-width: 90%; height: auto; padding: 1 2; border: thick $accent; background: $surface; }
     #dialog.danger { border: thick $error; }
+    #help { width: 84; max-width: 95%; height: auto; max-height: 95%; padding: 1 2; border: thick $accent; background: $surface; }
     #dialog-title { text-style: bold; margin-bottom: 1; }
     #dialog-keys { margin-top: 1; color: $text-muted; }
     """
 
     BINDINGS = [
-        Binding("up,w", "move(-1)", "Up", show=False),
-        Binding("down,s", "move(1)", "Down", show=False),
-        Binding("left,a", "switch('left')", "Left", show=False),
-        Binding("right,d", "switch('right')", "Right", show=False),
+        Binding("up,w,k", "move(-1)", "Up", show=False),
+        Binding("down,s,j", "move(1)", "Down", show=False),
+        Binding("left,a,h", "switch('left')", "Left", show=False),
+        Binding("right,d,l", "switch('right')", "Right", show=False),
         Binding("enter", "activate", "Open", show=False),
         Binding("escape", "parent", "Parent", show=False),
-        Binding("shift+right,D,shift+d", "copy('right')", "Copy right", show=False),
-        Binding("shift+left,A,shift+a", "copy('left')", "Copy left", show=False),
+        Binding("shift+right,D,shift+d,L,shift+l", "copy('right')", "Copy right", show=False),
+        Binding("shift+left,A,shift+a,H,shift+h", "copy('left')", "Copy left", show=False),
         Binding("ctrl+d", "delete", "Delete", show=False),
-        Binding("q,Q,shift+q", "quit", "Quit", show=False),
+        Binding("ctrl+x", "cancel", "Cancel", show=False),
+        Binding("r,R,f5", "reload", "Reload", show=False),
+        Binding("question_mark,f1", "help", "Help", show=False),
+        Binding("q,Q,shift+q,ctrl+q", "quit", "Quit", show=False),
     ]
 
-    def __init__(self, local: LocalBackend, remote: RemoteBackend, local_path: str = ".") -> None:
+    def __init__(
+        self,
+        local: LocalBackend,
+        remote: RemoteBackend,
+        local_path: str = ".",
+        remote_path: str = "",
+        large_bytes: int = DEFAULT_LARGE_BYTES,
+    ) -> None:
         super().__init__()
         self.backends = {LEFT: local, RIGHT: remote}
-        self.start_paths = {LEFT: local_path, RIGHT: remote.home()}
+        self.start_paths = {LEFT: local_path, RIGHT: remote_path}
+        self.large_bytes = large_bytes
         self.active = LEFT
-        self.busy = False
+        self.busy = False  # a transfer or delete is in progress
+        self.job: Job | None = None
         self._esc_times: deque[float] = deque(maxlen=5)
         self._hint_timer = None
 
@@ -277,6 +111,7 @@ class SCPCommander(App):
 
     def on_mount(self) -> None:
         self.set_active(LEFT)
+        self.status("")
         for side in (LEFT, RIGHT):
             self.load(side, self.start_paths[side])
 
@@ -296,6 +131,9 @@ class SCPCommander(App):
     def other(self) -> Panel:
         return self.panel(RIGHT if self.active == LEFT else LEFT)
 
+    def opposite(self, panel: Panel) -> Panel:
+        return self.panel(RIGHT if panel.side == LEFT else LEFT)
+
     def set_active(self, side: str) -> None:
         self.active = side
         for s in (LEFT, RIGHT):
@@ -303,10 +141,19 @@ class SCPCommander(App):
 
     def status(self, msg: str, error: bool = False) -> None:
         bar = self.query_one("#status", Static)
-        bar.update(Text(msg))
+        bar.update(Text(msg or IDLE_STATUS))
         bar.set_class(error, "error")
 
-    # -- key hints on the entries --------------------------------------------
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        return not isinstance(self.screen, ModalScreen)  # dialogs handle their own keys
+
+    async def _confirm(self, screen: ConfirmScreen) -> bool:
+        """Show a dialog from a worker and wait for the answer."""
+        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self.push_screen(screen, lambda ok: fut.set_result(bool(ok)))
+        return await fut
+
+    # -- key hints on the entries ------------------------------------------
     def refresh_hints(self) -> None:
         """Label the entries each key would lead to, and place the copy ghost row."""
         for side in (LEFT, RIGHT):
@@ -315,15 +162,17 @@ class SCPCommander(App):
             idx = p.olist.highlighted
             if idx is not None and idx < len(p.rows):
                 if side != self.active:
-                    hints.setdefault(idx, []).append("→/D" if side == RIGHT else "←/A")
+                    hints.setdefault(idx, []).append(TO_RIGHT_KEYS if side == RIGHT else TO_LEFT_KEYS)
                 else:
-                    hints.setdefault(idx - 1, []).append("↑/W")
-                    hints.setdefault(idx + 1, []).append("↓/S")
+                    hints.setdefault(idx - 1, []).append(UP_KEYS)
+                    hints.setdefault(idx + 1, []).append(DOWN_KEYS)
                     row = p.rows[idx]
                     if row is PARENT:
                         hints.setdefault(idx, []).append("Enter/Esc up")
                     else:
-                        hints.setdefault(idx, []).append("Enter open" if row.is_dir else "Enter copy…")
+                        hints.setdefault(idx, []).append(
+                            "Enter open" if row.is_dir else "Enter copy…"
+                        )
                         if p.show_parent:
                             hints.setdefault(0, []).append("Esc up")
             n = len(p.rows)
@@ -343,21 +192,18 @@ class SCPCommander(App):
         y = src.olist.highlighted - int(src.olist.scroll_offset.y)
         if not 0 <= y < dst.olist.size.height:
             return
-        key = "Shift+→ / D" if src.side == LEFT else "Shift+← / A"
+        key = "Shift+→ / D / L" if src.side == LEFT else "Shift+← / A / H"
         name = entry.name + ("/" if entry.is_dir else "")
         text = Text(f" {key}  copy ‘{name}’ here")
         if any(e.name == entry.name for e in dst.entries):
             text.append("  (overwrites)", style="#b58900")
         dh = dst.olist.highlighted
         if dh is not None and dh - int(dst.olist.scroll_offset.y) == y:
-            text.append("   ·   " + ("→/D" if dst.side == RIGHT else "←/A") + " go here")
+            text.append("   ·   " + (TO_RIGHT_KEYS if dst.side == RIGHT else TO_LEFT_KEYS) + " go here")
         ghost = dst.query_one(Ghost)
         ghost.styles.offset = (0, y)
         ghost.update(text)
         ghost.display = True
-
-    def check_action(self, action: str, parameters: tuple) -> bool | None:
-        return not isinstance(self.screen, ModalScreen)
 
     # -- loading -----------------------------------------------------------
     def load(self, side: str, path: str, select: str | None = None) -> None:
@@ -370,10 +216,18 @@ class SCPCommander(App):
             resolved, entries = await asyncio.to_thread(panel.backend.listdir, path)
         except BackendError as exc:
             self.status(str(exc), error=True)
+            if not panel.loaded:  # nothing to show yet: say why inside the panel
+                panel.set_notice(f"⚠ {exc}\n\nPress R to retry, Q to quit.", error=True)
             return
         panel.show(resolved, entries, select)
         self.refresh_hints()
         self.status("")
+
+    def action_reload(self) -> None:
+        for side in (LEFT, RIGHT):
+            p = self.panel(side)
+            cur = p.current
+            self.load(side, p.path or self.start_paths[side], select=cur.name if cur else None)
 
     # -- navigation actions -------------------------------------------------
     def action_move(self, delta: int) -> None:
@@ -390,9 +244,14 @@ class SCPCommander(App):
         if len(self._esc_times) == self._esc_times.maxlen and now - self._esc_times[0] < 2.0:
             self.flash_quit_hint()
         panel = self.cur
-        parent = panel.backend.sep_path.dirname(panel.path)
-        if panel.path and parent != panel.path:
-            self.load(self.active, parent, select=panel.backend.sep_path.basename(panel.path))
+        mod = panel.backend.path_mod
+        parent = mod.dirname(panel.path)
+        if not panel.loaded:
+            self.status("Nothing loaded here yet — press R to retry.", error=True)
+        elif parent == panel.path:
+            self.status("Already at the top of this file system.")
+        else:
+            self.load(self.active, parent, select=mod.basename(panel.path))
 
     def flash_quit_hint(self) -> None:
         keys = self.query_one("#keys", Static)
@@ -412,6 +271,7 @@ class SCPCommander(App):
         panel = self.cur
         idx = panel.olist.highlighted
         if idx is None:
+            self.status("Nothing here to open." if panel.loaded else "Not loaded — press R to retry.", error=not panel.loaded)
             return
         row = panel.rows[idx]
         if row is PARENT:
@@ -421,86 +281,230 @@ class SCPCommander(App):
         else:
             self.request_transfer(panel, row, ask=True)
 
+    def action_help(self) -> None:
+        self.push_screen(HelpScreen())
+
+    def action_cancel(self) -> None:
+        if self.busy and self.job:
+            self.job.cancel()
+            self.status("Cancelling …")
+        else:
+            self.status("Nothing to cancel.")
+
+    # -- quit ---------------------------------------------------------------
+    def action_quit(self) -> None:
+        if self.busy:
+            self.run_worker(self._confirm_quit(), group="quit", exclusive=True)
+        else:
+            self.exit()
+
+    async def _confirm_quit(self) -> None:
+        ok = await self._confirm(
+            ConfirmScreen(
+                "Quit?",
+                "An operation is still running.\nQuitting cancels it; a partial copy may remain.",
+                enter_confirms=False,
+                danger=True,
+            )
+        )
+        if ok:
+            if self.job:
+                self.job.cancel()
+            self.exit()
+
     # -- transfer -----------------------------------------------------------
     def action_copy(self, direction: str) -> None:
         if self.active != (RIGHT if direction == LEFT else LEFT):
             side_from = "left" if direction == RIGHT else "right"
-            self.status(f"Shift+{'←' if direction == LEFT else '→'} copies from the {side_from} panel.", error=True)
+            arrow = "←" if direction == LEFT else "→"
+            self.status(f"Shift+{arrow} copies from the {side_from} panel.", error=True)
             return
         entry = self.cur.current
         if entry is None:
-            self.status("Nothing selected to copy.", error=True)
+            self.status("Nothing selected to copy (move off '..').", error=True)
             return
         self.request_transfer(self.cur, entry, ask=False)
 
     def request_transfer(self, src: Panel, entry: Entry, ask: bool) -> None:
-        dst = self.panel(RIGHT if src.side == LEFT else LEFT)
-        exists = any(e.name == entry.name for e in dst.entries)
-        if not (ask or exists):
-            self.start_transfer(src, entry)
-            return
-        detail = f"{entry.name}{'/' if entry.is_dir else ''}\n→ {dst.backend.label}:{dst.path}"
-        if exists:
-            detail += "\n\n[b]Already exists there and will be overwritten.[/b]"
-        title = "Overwrite?" if exists else ("Transfer directory?" if entry.is_dir else "Transfer file?")
+        dst = self.opposite(src)
+        error = self.check_transfer(src, dst, entry)
+        if error:
+            self.status(error, error=True)
+        elif self.busy:
+            self.status("Another operation is still running (Ctrl+X cancels a copy).", error=True)
+        else:
+            self.busy = True
+            self.job = Job()
+            self.run_worker(self._transfer_flow(src, dst, entry, ask, self.job), group="op")
 
-        def done(ok: bool | None) -> None:
-            if ok:
-                self.start_transfer(src, entry)
+    def check_transfer(self, src: Panel, dst: Panel, entry: Entry) -> str | None:
+        """Cheap synchronous sanity checks. Returns an error message or None."""
+        for p in (src, dst):
+            if not p.loaded:
+                return f"The {p.side} panel isn't loaded — press R to retry."
+        existing = next((e for e in dst.entries if e.name == entry.name), None)
+        if existing and existing.is_dir != entry.is_dir:
+            kind = lambda e: "a directory" if e.is_dir else "a file"  # noqa: E731
+            return f"'{entry.name}' is {kind(entry)} here but {kind(existing)} there — refusing."
+        remote = self.backends[RIGHT]
+        if remote.is_localhost() and src.backend.join(src.path, entry.name) == dst.backend.join(
+            dst.path, entry.name
+        ):
+            return "Source and destination are the same file (remote is localhost)."
+        return None
 
-        self.push_screen(ConfirmScreen(title, detail, danger=exists), done)
-
-    def start_transfer(self, src: Panel, entry: Entry) -> None:
-        if self.busy:
-            self.status("A transfer is already in progress.", error=True)
-            return
-        self.busy = True
-        self.run_worker(self._transfer(src, entry), group="transfer")
-
-    async def _transfer(self, src: Panel, entry: Entry) -> None:
-        dst = self.panel(RIGHT if src.side == LEFT else LEFT)
+    async def _transfer_flow(
+        self, src: Panel, dst: Panel, entry: Entry, ask: bool, job: Job
+    ) -> None:
         src_path = src.backend.join(src.path, entry.name)
         dst_dir = dst.path
-        self.status(f"Copying {entry.name} → {dst.backend.label}:{dst_dir} …")
+        shown = entry.name + ("/" if entry.is_dir else "")
         try:
-            await asyncio.to_thread(transfer, src.backend, src_path, dst.backend, dst_dir)
-            resolved, entries = await asyncio.to_thread(dst.backend.listdir, dst.path)
+            # 1. preflight: size and free space
+            self.status(f"Checking {shown} …")
+            size = entry.size
+            if entry.is_dir:
+                size = await asyncio.to_thread(src.backend.tree_size, src_path)
+            free = await asyncio.to_thread(dst.backend.free_space, dst_dir)
+            if job.cancelled:
+                raise Cancelled()
+            if size is not None and free is not None and size > free:
+                self.status(
+                    f"Not enough space on {dst.backend.label}: need {human_size(size)}, "
+                    f"only {human_size(free)} free.",
+                    error=True,
+                )
+                return
+
+            # 2. decide whether to ask
+            existing = next((e for e in dst.entries if e.name == entry.name), None)
+            notes: list[str] = []
+            danger = False
+            title = "Transfer directory?" if entry.is_dir else "Transfer file?"
+            if existing:
+                danger = True
+                title = "Merge into existing directory?" if entry.is_dir else "Overwrite?"
+                notes.append(
+                    "Already exists there: files with the same name will be overwritten."
+                    if entry.is_dir
+                    else "Already exists there and will be overwritten."
+                )
+            if size is None:
+                danger = True
+                title = "Large transfer?"
+                notes.append("Size could not be determined.")
+            elif size >= self.large_bytes:
+                danger = True
+                title = "Large transfer?"
+                notes.append(f"Large transfer (limit {human_size(self.large_bytes)}).")
+            if ask or notes:
+                detail = f"{shown}\n→ {dst.backend.label}:{dst_dir}"
+                if size is not None:
+                    detail += f"\nSize: {human_size(size)}"
+                if notes:
+                    detail += "\n\n[b]" + "\n".join(notes) + "[/b]"
+                if not await self._confirm(ConfirmScreen(title, detail, danger=danger)):
+                    self.status("Cancelled.")
+                    return
+
+            # 3. copy
+            started = time.monotonic()
+            label = f"{shown} → {dst.backend.label}:{dst_dir}"
+
+            def tick() -> None:
+                self.status(
+                    f"Copying {label}  {time.monotonic() - started:.0f}s  (Ctrl+X to cancel)"
+                )
+
+            tick()
+            timer = self.set_interval(1.0, tick)
+            result: BackendError | None = None
+            try:
+                await asyncio.to_thread(transfer, src.backend, src_path, dst.backend, dst_dir, job)
+            except BackendError as exc:
+                result = exc
+            finally:
+                timer.stop()
+
+            # 4. refresh the destination (even after a failure: partial files may exist)
+            select = entry.name if not result else (dst.current.name if dst.current else None)
+            if dst.path == dst_dir:
+                try:
+                    resolved, entries = await asyncio.to_thread(dst.backend.listdir, dst_dir)
+                    dst.show(resolved, entries, select=select)
+                    self.refresh_hints()
+                except BackendError:
+                    pass
+            if isinstance(result, Cancelled):
+                self.status(
+                    f"Cancelled — a partial copy of {shown} may remain in {dst.backend.label}:{dst_dir}",
+                    error=True,
+                )
+            elif result:
+                self.status(f"Transfer failed: {result}", error=True)
+            else:
+                took = time.monotonic() - started
+                size_txt = f" ({human_size(size)})" if size is not None else ""
+                self.status(f"Copied {shown}{size_txt} → {dst.backend.label}:{dst_dir} in {took:.0f}s")
+        except Cancelled:
+            self.status("Cancelled.")
         except BackendError as exc:
             self.status(f"Transfer failed: {exc}", error=True)
-            return
         finally:
             self.busy = False
-        dst.show(resolved, entries, select=entry.name)
-        self.refresh_hints()
-        self.status(f"Copied {entry.name} → {dst.backend.label}:{dst_dir}")
+            self.job = None
 
     # -- delete -------------------------------------------------------------
     def action_delete(self) -> None:
         panel = self.cur
         entry = panel.current
         if entry is None:
+            self.status("Select a file or folder to delete ('..' can't be deleted).", error=True)
             return
-        extra = "\n\nThe directory and ALL its contents will be removed." if entry.is_dir else ""
-        detail = f"{entry.name}{'/' if entry.is_dir else ''}\non {panel.backend.label}:{panel.path}{extra}"
-
-        def done(ok: bool | None) -> None:
-            if ok:
-                self.run_worker(self._delete(panel, entry), group="delete")
-
-        self.push_screen(ConfirmScreen("Delete?", detail, enter_confirms=False, danger=True), done)
-
-    async def _delete(self, panel: Panel, entry: Entry) -> None:
-        names = [e.name for e in panel.entries]
-        i = names.index(entry.name) if entry.name in names else 0
-        neighbour = names[i + 1] if i + 1 < len(names) else (names[i - 1] if i > 0 else None)
-        try:
-            await asyncio.to_thread(
-                panel.backend.delete, panel.backend.join(panel.path, entry.name), entry.is_dir
+        path = panel.backend.join(panel.path, entry.name)
+        if is_protected_path(panel.backend, path):
+            self.status(
+                f"Refusing to delete {path}: root, top-level and home directories are protected.",
+                error=True,
             )
+        elif self.busy:
+            self.status("Another operation is still running (Ctrl+X cancels a copy).", error=True)
+        else:
+            self.busy = True
+            self.job = None
+            self.run_worker(self._delete_flow(panel, entry, path), group="op")
+
+    async def _delete_flow(self, panel: Panel, entry: Entry, path: str) -> None:
+        shown = entry.name + ("/" if entry.is_dir else "")
+        try:
+            size: int | None = entry.size
+            if entry.is_dir:
+                self.status(f"Measuring {shown} …")
+                size = await asyncio.to_thread(panel.backend.tree_size, path)
+            lines = [shown, f"on {panel.backend.label}:{panel.path}"]
+            if entry.is_dir:
+                lines.append(
+                    f"\nThe directory and ALL its contents "
+                    f"({human_size(size) if size is not None else 'size unknown'}) will be removed."
+                )
+            elif size is not None:
+                lines.append(f"Size: {human_size(size)}")
+            lines.append("\n[b]This cannot be undone.[/b]")
+            screen = ConfirmScreen("Delete?", "\n".join(lines), enter_confirms=False, danger=True)
+            if not await self._confirm(screen):
+                self.status("Delete cancelled.")
+                return
+
+            names = [e.name for e in panel.entries]
+            i = names.index(entry.name) if entry.name in names else 0
+            neighbour = names[i + 1] if i + 1 < len(names) else (names[i - 1] if i > 0 else None)
+            self.status(f"Deleting {shown} …")
+            await asyncio.to_thread(panel.backend.delete, path, entry.is_dir)
             resolved, entries = await asyncio.to_thread(panel.backend.listdir, panel.path)
+            panel.show(resolved, entries, select=neighbour)
+            self.refresh_hints()
+            self.status(f"Deleted {shown}")
         except BackendError as exc:
             self.status(f"Delete failed: {exc}", error=True)
-            return
-        panel.show(resolved, entries, select=neighbour)
-        self.refresh_hints()
-        self.status(f"Deleted {entry.name}")
+        finally:
+            self.busy = False

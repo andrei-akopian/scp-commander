@@ -11,15 +11,23 @@ import posixpath
 import re
 import shlex
 import shutil
-import stat as _stat
+import stat
 import subprocess
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+LOCALHOST_NAMES = {"localhost", "127.0.0.1", "::1"}
+
 
 class BackendError(Exception):
-    """Raised when a file operation fails (message is user presentable)."""
+    """A file operation failed; the message is meant to be shown to the user."""
+
+
+class Cancelled(BackendError):
+    """The user cancelled a running transfer."""
 
 
 @dataclass(frozen=True)
@@ -35,32 +43,54 @@ def sort_entries(entries: list[Entry]) -> list[Entry]:
     return sorted(entries, key=lambda e: (not e.is_dir, e.name.lower(), e.name))
 
 
+def explain_ssh_error(stderr: str, host: str = "") -> str:
+    """Turn raw ssh/scp stderr into a one-line message, with a hint for common failures."""
+    lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+    last = lines[-1] if lines else ""
+    low = (stderr or "").lower()
+    if "permission denied (" in low:  # ssh authentication failure, not a remote rm/cp error
+        return f"{last} — passwords can't be typed here; use an ssh key or ssh-agent."
+    if "host key verification failed" in low or "host identification has changed" in low:
+        return f"{last} — run `ssh {host}` once in a normal terminal to check the host key."
+    if "could not resolve hostname" in low or "name or service not known" in low:
+        return f"{last} — check the host name."
+    if "connection refused" in low or "timed out" in low or "no route to host" in low:
+        return f"{last} — check host, port (-p) and network."
+    return last
+
+
 class Backend:
     label: str = ""
-    sep_path = os.path
-
-    def home(self) -> str:
-        raise NotImplementedError
+    path_mod = os.path  # os.path or posixpath, used for joining/splitting paths
+    home_dir: str | None = None
 
     def listdir(self, path: str) -> tuple[str, list[Entry]]:
         """Return (resolved absolute path, sorted entries without '..')."""
         raise NotImplementedError
 
     def join(self, path: str, name: str) -> str:
-        return self.sep_path.join(path, name)
+        return self.path_mod.join(path, name)
 
     def delete(self, path: str, is_dir: bool) -> None:
         raise NotImplementedError
 
-    def close(self) -> None:  # pragma: no cover - default no-op
+    def tree_size(self, path: str) -> int | None:
+        """Total bytes below `path`, or None when it could not be determined in time."""
+        raise NotImplementedError
+
+    def free_space(self, path: str) -> int | None:
+        """Free bytes on the file system holding `path`, or None if unknown."""
+        raise NotImplementedError
+
+    def close(self) -> None:
         pass
 
 
 class LocalBackend(Backend):
     label = "local"
 
-    def home(self) -> str:
-        return os.path.expanduser("~")
+    def __init__(self) -> None:
+        self.home_dir = os.path.expanduser("~")
 
     def listdir(self, path: str) -> tuple[str, list[Entry]]:
         path = os.path.abspath(os.path.expanduser(path))
@@ -76,7 +106,7 @@ class LocalBackend(Backend):
                         except OSError:
                             continue
                     entries.append(
-                        Entry(de.name, _stat.S_ISDIR(st.st_mode), st.st_size, st.st_mtime)
+                        Entry(de.name, stat.S_ISDIR(st.st_mode), st.st_size, st.st_mtime)
                     )
         except OSError as exc:
             raise BackendError(f"{path}: {exc.strerror or exc}") from exc
@@ -90,6 +120,33 @@ class LocalBackend(Backend):
                 os.remove(path)
         except OSError as exc:
             raise BackendError(f"delete failed: {exc.strerror or exc}") from exc
+
+    def tree_size(self, path: str, budget: float = 5.0) -> int | None:
+        deadline = time.monotonic() + budget
+        total = 0
+        stack = [path]
+        while stack:
+            if time.monotonic() > deadline:
+                return None
+            try:
+                with os.scandir(stack.pop()) as it:
+                    for de in it:
+                        try:
+                            if de.is_dir(follow_symlinks=False):
+                                stack.append(de.path)
+                            else:
+                                total += de.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return total
+
+    def free_space(self, path: str) -> int | None:
+        try:
+            return shutil.disk_usage(path).free
+        except OSError:
+            return None
 
 
 # perms links owner group size Mon day (time|year) name
@@ -127,7 +184,7 @@ def parse_ls_line(line: str, now: datetime | None = None) -> Entry | None:
 
 
 class RemoteBackend(Backend):
-    sep_path = posixpath
+    path_mod = posixpath
 
     def __init__(
         self,
@@ -148,6 +205,8 @@ class RemoteBackend(Backend):
         self._common = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
             "-o", "ControlMaster=auto",
             "-o", f"ControlPath={self._ctl_dir}/%C",
             "-o", "ControlPersist=120",
@@ -155,19 +214,31 @@ class RemoteBackend(Backend):
         if identity:
             self._common += ["-i", identity]
 
+    @property
+    def hostname(self) -> str:
+        return self.host.rsplit("@", 1)[-1]
+
+    def is_localhost(self) -> bool:
+        return self.hostname in LOCALHOST_NAMES
+
     # -- helpers -----------------------------------------------------------
-    def _ssh(self, remote_cmd: str) -> str:
+    def _ssh(self, remote_cmd: str, timeout: float = 60) -> str:
         argv = [self.ssh_cmd, *self._common]
         if self.port:
             argv += ["-p", str(self.port)]
         argv += [self.host, remote_cmd]
         try:
-            res = subprocess.run(argv, capture_output=True, text=True, errors="replace")
+            res = subprocess.run(
+                argv, capture_output=True, text=True, errors="replace", timeout=timeout
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BackendError(f"{self.host}: no answer within {timeout:.0f}s") from exc
         except OSError as exc:
             raise BackendError(f"cannot run {self.ssh_cmd}: {exc}") from exc
         if res.returncode != 0:
-            err = (res.stderr or "").strip().splitlines()
-            raise BackendError(err[-1] if err else f"ssh exited with {res.returncode}")
+            raise BackendError(
+                explain_ssh_error(res.stderr, self.host) or f"ssh exited with {res.returncode}"
+            )
         return res.stdout
 
     def scp_argv(self, src: str, dst: str) -> list[str]:
@@ -180,9 +251,6 @@ class RemoteBackend(Backend):
         return f"{self.host}:{path}"
 
     # -- interface ---------------------------------------------------------
-    def home(self) -> str:
-        return ""  # empty means "login directory"
-
     def listdir(self, path: str) -> tuple[str, list[Entry]]:
         cd = f"cd -- {shlex.quote(path)}" if path else "cd"
         out = self._ssh(f"{cd} || exit 3; pwd; LC_ALL=C ls -lAL 2>/dev/null; true")
@@ -190,12 +258,28 @@ class RemoteBackend(Backend):
         if not lines:
             raise BackendError(f"{path or '~'}: cannot read directory")
         resolved = lines[0]
+        if not path:
+            self.home_dir = resolved
         entries = [e for e in (parse_ls_line(l) for l in lines[1:]) if e]
         return resolved, sort_entries(entries)
 
     def delete(self, path: str, is_dir: bool) -> None:
         flag = "-rf" if is_dir else "-f"
         self._ssh(f"rm {flag} -- {shlex.quote(path)}")
+
+    def tree_size(self, path: str) -> int | None:
+        try:
+            out = self._ssh(f"du -sk -- {shlex.quote(path)} 2>/dev/null | tail -1", timeout=20)
+            return int(out.split()[0]) * 1024
+        except (BackendError, ValueError, IndexError):
+            return None
+
+    def free_space(self, path: str) -> int | None:
+        try:
+            out = self._ssh(f"df -Pk -- {shlex.quote(path)} | tail -1", timeout=15)
+            return int(out.split()[3]) * 1024
+        except (BackendError, ValueError, IndexError):
+            return None
 
     def close(self) -> None:
         try:
@@ -209,18 +293,58 @@ class RemoteBackend(Backend):
         shutil.rmtree(self._ctl_dir, ignore_errors=True)
 
 
-def transfer(src: Backend, src_path: str, dst: Backend, dst_dir: str) -> None:
+class Job:
+    """Handle that lets another thread cancel a running transfer."""
+
+    def __init__(self) -> None:
+        self.cancelled = False
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+
+    def attach(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._proc = proc
+            if self.cancelled:
+                proc.terminate()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled = True
+            if self._proc and self._proc.poll() is None:
+                self._proc.terminate()
+
+
+def transfer(
+    src: Backend, src_path: str, dst: Backend, dst_dir: str, job: Job | None = None
+) -> None:
     """Copy src_path (file or directory) into dst_dir on the other backend via scp."""
     if isinstance(src, RemoteBackend) and isinstance(dst, LocalBackend):
         argv = src.scp_argv(src.remote_spec(src_path), dst_dir.rstrip("/") + "/")
+        host = src.host
     elif isinstance(src, LocalBackend) and isinstance(dst, RemoteBackend):
         argv = dst.scp_argv(src_path, dst.remote_spec(dst_dir.rstrip("/") + "/"))
+        host = dst.host
     else:
         raise BackendError("transfer needs one local and one remote side")
     try:
-        res = subprocess.run(argv, capture_output=True, text=True, errors="replace")
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace"
+        )
     except OSError as exc:
         raise BackendError(f"cannot run scp: {exc}") from exc
-    if res.returncode != 0:
-        err = (res.stderr or "").strip().splitlines()
-        raise BackendError(err[-1] if err else f"scp exited with {res.returncode}")
+    if job:
+        job.attach(proc)
+    _, err = proc.communicate()
+    if job and job.cancelled:
+        raise Cancelled("transfer cancelled")
+    if proc.returncode != 0:
+        raise BackendError(explain_ssh_error(err, host) or f"scp exited with {proc.returncode}")
+
+
+def is_protected_path(backend: Backend, path: str) -> bool:
+    """Paths that must never be deleted from the UI: root, top-level dirs, and $HOME."""
+    mod = backend.path_mod
+    path = mod.normpath(path)
+    if path == mod.sep or mod.dirname(path) == mod.sep:
+        return True
+    return backend.home_dir is not None and path == mod.normpath(backend.home_dir)

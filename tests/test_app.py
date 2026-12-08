@@ -4,7 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from scp_commander.app import LEFT, RIGHT, ConfirmScreen, SCPCommander, format_row, human_size
+from scp_commander.app import SCPCommander
+from scp_commander.formatting import format_row, human_size
+from scp_commander.screens import ConfirmScreen
+from scp_commander.widgets import LEFT, RIGHT
 from scp_commander.backends import (
     Entry,
     LocalBackend,
@@ -109,7 +112,7 @@ def test_remote_bad_dir(remote, tmp_path):
 
 
 # ---- UI -------------------------------------------------------------------
-async def make_app(tmp_path, remote):
+async def make_app(tmp_path, remote, **kw):
     ldir, rdir = tmp_path / "local", tmp_path / "remote"
     ldir.mkdir()
     rdir.mkdir()
@@ -118,14 +121,20 @@ async def make_app(tmp_path, remote):
     (ldir / "b.txt").write_text("B")
     (rdir / "sub").mkdir()
     (rdir / "r1.txt").write_text("R")
-    app = SCPCommander(LocalBackend(), remote, local_path=str(ldir))
+    app = SCPCommander(LocalBackend(), remote, local_path=str(ldir), **kw)
     app.start_paths[RIGHT] = str(rdir)
     return app, ldir, rdir
 
 
 async def settle(pilot):
-    await pilot.pause()
-    await pilot.app.workers.wait_for_complete()
+    """Wait until background work is done, or a dialog is waiting for an answer."""
+    from textual.screen import ModalScreen
+
+    app = pilot.app
+    for _ in range(300):
+        await pilot.pause(0.02)
+        if isinstance(app.screen, ModalScreen) or all(w.is_finished for w in app.workers):
+            break
     await pilot.pause()
 
 
@@ -164,13 +173,13 @@ async def test_ui_enter_on_file_confirms_transfer(tmp_path, remote):
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(pilot)
         await pilot.press("down", "enter")  # a.txt
-        await pilot.pause()
+        await settle(pilot)
         assert isinstance(app.screen, ConfirmScreen)
         await pilot.press("n")
         await settle(pilot)
         assert not (rdir / "a.txt").exists()
         await pilot.press("enter")
-        await pilot.pause()
+        await settle(pilot)
         assert isinstance(app.screen, ConfirmScreen)
         await pilot.press("enter")
         await settle(pilot)
@@ -206,7 +215,7 @@ async def test_ui_copy_wrong_direction_and_overwrite_prompt(tmp_path, remote):
         await pilot.press("shift+left")  # active is left: wrong direction
         assert not isinstance(app.screen, ConfirmScreen)
         await pilot.press("down", "shift+right")  # a.txt exists remotely
-        await pilot.pause()
+        await settle(pilot)
         assert isinstance(app.screen, ConfirmScreen)
         await pilot.press("n")
         await settle(pilot)
@@ -221,7 +230,7 @@ async def test_ui_delete_needs_y(tmp_path, remote):
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(pilot)
         await pilot.press("down", "ctrl+d")  # a.txt
-        await pilot.pause()
+        await settle(pilot)
         assert isinstance(app.screen, ConfirmScreen)
         await pilot.press("enter")  # enter must not confirm a delete
         await pilot.pause()
@@ -256,35 +265,239 @@ async def test_ui_quit_key(tmp_path, remote):
 
 def test_format_row_hint():
     e = Entry("hello.txt", False, 1)
-    row = format_row(e, 50, "↑/W").plain
-    assert "hello.txt" in row and "↑/W" in row and len(row) == 50
+    row = format_row(e, 50, "↑/W/K").plain
+    assert "hello.txt" in row and "↑/W/K" in row and len(row) == 50
     # too narrow to keep a readable name: hint is dropped
-    assert "↑/W" not in format_row(e, 9, "↑/W").plain
+    assert "↑/W/K" not in format_row(e, 9, "↑/W/K").plain
     # long name is truncated to make room for the hint
     long = format_row(Entry("x" * 60, False), 30, "Enter open").plain
     assert "… Enter open" in long and len(long) == 30
 
 
 async def test_ui_key_hints_and_ghost_row(tmp_path, remote):
-    from scp_commander.app import Ghost
+    from scp_commander.widgets import Ghost
 
     app, ldir, rdir = await make_app(tmp_path, remote)
     async with app.run_test(size=(120, 30)) as pilot:
         await settle(pilot)
         left, right = app.panel(LEFT), app.panel(RIGHT)
         # rows: 0 '..', 1 adir (cursor), 2 a.txt, 3 b.txt
-        assert left.hints == {0: "↑/W · Esc up", 1: "Enter open", 2: "↓/S"}
-        assert right.hints == {1: "→/D"}
+        assert left.hints == {0: "↑/W/K · Esc up", 1: "Enter open", 2: "↓/S/J"}
+        assert right.hints == {1: "→/D/L"}
         await pilot.press("down")  # a.txt
-        assert left.hints == {0: "Esc up", 1: "↑/W", 2: "Enter copy…", 3: "↓/S"}
+        assert left.hints == {0: "Esc up", 1: "↑/W/K", 2: "Enter copy…", 3: "↓/S/J"}
         ghost = right.query_one(Ghost)
         await pilot.pause()
         assert ghost.display and ghost.styles.offset.y.value == 2
         assert not left.query_one(Ghost).display
-        assert "Shift+→ / D" in str(ghost.render()) and "a.txt" in str(ghost.render())
+        assert "Shift+→ / D / L" in str(ghost.render()) and "a.txt" in str(ghost.render())
         await pilot.press("d")  # right is active now; ghost moves to the left panel
         await pilot.pause()
-        assert left.hints == {2: "←/A"} and not ghost.display
+        assert left.hints == {2: "←/A/H"} and not ghost.display
         lg = left.query_one(Ghost)
         assert lg.display and lg.styles.offset.y.value == 1  # level with 'sub/'
-        assert "Shift+← / A" in str(lg.render()) and "sub/" in str(lg.render())
+        assert "Shift+← / A / H" in str(lg.render()) and "sub/" in str(lg.render())
+
+
+def status_text(app) -> str:
+    return str(app.query_one("#status").render())
+
+
+# ---- vim keys -------------------------------------------------------------
+async def test_ui_vim_keys(tmp_path, remote):
+    app, ldir, rdir = await make_app(tmp_path, remote)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        left, right = app.panel(LEFT), app.panel(RIGHT)
+        await pilot.press("j", "j")
+        assert left.current.name == "b.txt"
+        await pilot.press("k")
+        assert left.current.name == "a.txt"
+        await pilot.press("l")
+        assert app.active == RIGHT
+        await pilot.press("h")
+        assert app.active == LEFT
+        await pilot.press("L")  # shift+l == copy to the right, no dialog
+        await settle(pilot)
+        assert (rdir / "a.txt").read_text() == "A"
+        await pilot.press("l", "j", "H")  # r1.txt? copy right->left via H
+        await settle(pilot)
+        assert (ldir / "a.txt").exists()
+
+
+# ---- protections ----------------------------------------------------------
+async def test_ui_large_transfer_asks_even_for_shift(tmp_path, remote):
+    app, ldir, rdir = await make_app(tmp_path, remote, large_bytes=10)
+    (ldir / "big.bin").write_bytes(b"x" * 50)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        names = [e.name for e in app.panel(LEFT).entries]
+        await pilot.press(*["down"] * (names.index("big.bin") + 1), "shift+right")
+        await settle(pilot)
+        assert isinstance(app.screen, ConfirmScreen)
+        assert "Large transfer" in str(app.screen.query_one("#dialog-title").render())
+        await pilot.press("n")
+        await settle(pilot)
+        assert not (rdir / "big.bin").exists()
+        await pilot.press("shift+right")
+        await settle(pilot)
+        await pilot.press("y")
+        await settle(pilot)
+        assert (rdir / "big.bin").exists()
+
+
+async def test_ui_directory_size_is_measured(tmp_path, remote):
+    app, ldir, rdir = await make_app(tmp_path, remote, large_bytes=100)
+    (ldir / "adir" / "f1").write_bytes(b"x" * 80)
+    (ldir / "adir" / "f2").write_bytes(b"x" * 80)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("shift+right")  # cursor on adir/
+        await settle(pilot)
+        assert isinstance(app.screen, ConfirmScreen)
+        await pilot.press("escape")
+
+
+async def test_ui_refuses_when_no_space(tmp_path, remote):
+    app, ldir, rdir = await make_app(tmp_path, remote)
+    (ldir / "c.txt").write_bytes(b"xx")
+    remote.free_space = lambda path: 1  # one byte free on the "remote"
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        names = [e.name for e in app.panel(LEFT).entries]
+        await pilot.press(*["down"] * names.index("c.txt"), "shift+right")
+        await settle(pilot)
+        assert not (rdir / "c.txt").exists()
+        assert "Not enough space" in status_text(app)
+
+
+async def test_ui_refuses_file_dir_mismatch(tmp_path, remote):
+    app, ldir, rdir = await make_app(tmp_path, remote)
+    (rdir / "a.txt").mkdir()  # remote has a *directory* named like local file a.txt
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("r")
+        await settle(pilot)
+        await pilot.press("down", "shift+right")
+        await settle(pilot)
+        assert not isinstance(app.screen, ConfirmScreen)
+        assert "refusing" in status_text(app)
+
+
+async def test_ui_protected_delete_refused(tmp_path, remote):
+    app, ldir, rdir = await make_app(tmp_path, remote)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        app.panel(LEFT).path = "/"
+        app.panel(LEFT).entries = [Entry("etc", True)]
+        app.panel(LEFT).show("/", [Entry("etc", True)])
+        await pilot.pause()
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert not isinstance(app.screen, ConfirmScreen)
+        assert "Refusing" in status_text(app)
+
+
+async def test_ui_delete_on_parent_row_explains(tmp_path, remote):
+    app, ldir, rdir = await make_app(tmp_path, remote)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("up", "ctrl+d")
+        await pilot.pause()
+        assert not isinstance(app.screen, ConfirmScreen)
+        assert "Select a file" in status_text(app)
+
+
+async def test_ui_cancel_running_transfer(tmp_path):
+    slow = tmp_path / "slowscp"
+    slow.write_text("#!/bin/sh\nexec sleep 30\n")
+    slow.chmod(0o755)
+    remote = RemoteBackend("h", ssh_cmd=f"{FAKEBIN}/ssh", scp_cmd=str(slow))
+    app, ldir, rdir = await make_app(tmp_path, remote)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        await pilot.press("down", "shift+right")
+        for _ in range(50):  # wait until the copy is running
+            await pilot.pause(0.05)
+            if app.busy and "Copying" in status_text(app):
+                break
+        assert app.busy
+        await pilot.press("q")  # quitting while busy asks first
+        await settle(pilot)
+        assert isinstance(app.screen, ConfirmScreen)
+        await pilot.press("n")
+        await pilot.pause()
+        await pilot.press("ctrl+x")
+        await settle(pilot)
+        assert not app.busy
+        assert "Cancelled" in status_text(app)
+    remote.close()
+
+
+async def test_ui_empty_dir_and_connection_error_notice(tmp_path, remote):
+    app, ldir, rdir = await make_app(tmp_path, remote)
+    (ldir / "adir").rmdir()
+    for f in ldir.iterdir():
+        f.unlink()
+    app.start_paths[RIGHT] = str(tmp_path / "does-not-exist")
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        assert app.panel(LEFT).query_one("Notice").display  # "(empty directory)"
+        right = app.panel(RIGHT)
+        assert not right.loaded and right.query_one("Notice").display
+        assert "retry" in str(right.query_one("Notice").render())
+        # fix the path and retry with R
+        app.start_paths[RIGHT] = str(rdir)
+        await pilot.press("r")
+        await settle(pilot)
+        assert right.loaded and not right.query_one("Notice").display
+
+
+async def test_ui_help_screen(tmp_path, remote):
+    from scp_commander.screens import HelpScreen
+
+    app, *_ = await make_app(tmp_path, remote)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle(pilot)
+        await pilot.press("question_mark")
+        await pilot.pause()
+        assert isinstance(app.screen, HelpScreen)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, HelpScreen)
+
+
+# ---- backend helpers ------------------------------------------------------
+def test_explain_ssh_error():
+    from scp_commander.backends import explain_ssh_error
+
+    msg = explain_ssh_error("me@h: Permission denied (publickey,password).", "h")
+    assert "ssh key" in msg
+    assert "ssh-agent" not in explain_ssh_error("rm: x: Permission denied", "h")
+    assert "ssh h" in explain_ssh_error("Host key verification failed.", "h")
+    assert explain_ssh_error("", "h") == ""
+
+
+def test_is_protected_path():
+    from scp_commander.backends import is_protected_path
+
+    b = LocalBackend()
+    assert is_protected_path(b, "/")
+    assert is_protected_path(b, "/etc")
+    assert is_protected_path(b, b.home_dir)
+    assert not is_protected_path(b, os.path.join(b.home_dir, "x"))
+    r = RemoteBackend("h", ssh_cmd=f"{FAKEBIN}/ssh")
+    assert not is_protected_path(r, "/srv/www")
+    r.home_dir = "/srv/www"
+    assert is_protected_path(r, "/srv/www/")
+    r.close()
+
+
+def test_tree_size_and_free_space(remote, tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "a").write_bytes(b"x" * 1000)
+    assert LocalBackend().tree_size(str(tmp_path / "d")) == 1000
+    assert LocalBackend().free_space(str(tmp_path)) > 0
+    assert remote.tree_size(str(tmp_path / "d")) >= 1000  # du counts blocks
+    assert remote.free_space(str(tmp_path)) > 0
+    assert remote.tree_size(str(tmp_path / "missing")) is None
